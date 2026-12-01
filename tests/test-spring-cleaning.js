@@ -95,7 +95,7 @@ test('nested activation checkpoints retain inner publication receipts', async ()
     assert.equal(row.delivery_state.deliveries.inner.receipt.data.id, 'child');
 });
 
-test('Discord video subscribers use pointers with zero media downloads', async () => {
+test('Discord video subscribers upload the file for inline preview', async () => {
     const { queue, row } = fixture();
     const post = axios.post, get = axios.get;
     const bodies = [];
@@ -106,9 +106,40 @@ test('Discord video subscribers use pointers with zero media downloads', async (
             { type: 'discord', url: 'https://discord.com/api/webhooks/one' },
             { type: 'webhook', url: 'https://discord.com/api/webhooks/two' }
         ] };
-        await queue.run(row, () => routeUserOutput({ text: '#video', media_url: 'https://cdn.discordapp.com/attachments/1/video.mp4?ex=123&hm=abc' }, {}, book));
+        await queue.run(row, () => routeUserOutput({
+            text: '#video',
+            media_url: 'https://cdn.discordapp.com/attachments/1/video.mp4?ex=123&hm=abc',
+            media_type: 'video/mp4'
+        }, {
+            mediaBuffer: Buffer.from('video-fixture'),
+            mediaContentType: 'video/mp4',
+            mediaFilename: 'twilio_video.mp4'
+        }, book));
         assert.equal(bodies.length, 2);
-        assert.match(bodies[0].embeds[0].description, /video.mp4/);
+        for (const body of bodies) {
+            assert.match(body.getHeaders()['content-type'], /multipart\/form-data/);
+            const payload = body.getBuffer().toString();
+            assert.match(payload, /filename="twilio_video\.mp4"/);
+            assert.match(payload, /video-fixture/);
+            assert.doesNotMatch(payload, /\[Attachment\]/);
+        }
+    } finally { axios.post = post; axios.get = get; }
+});
+
+test('Discord photo subscribers keep the inline CDN image preview', async () => {
+    const { queue, row } = fixture();
+    const post = axios.post, get = axios.get;
+    let sent;
+    axios.get = async () => { throw Error('Photos should keep using their CDN preview'); };
+    axios.post = async (_url, body) => { sent = body; return { data: { id: 'photo-fixture' } }; };
+    try {
+        const book = { outpipes_user: [{ type: 'discord', url: 'https://discord.com/api/webhooks/photo' }] };
+        await queue.run(row, () => routeUserOutput({
+            text: 'photo',
+            media_url: 'https://cdn.discordapp.com/attachments/1/photo.jpg?ex=123',
+            media_type: 'image/jpeg'
+        }, {}, book));
+        assert.equal(sent.embeds[0].image.url, 'https://cdn.discordapp.com/attachments/1/photo.jpg?ex=123');
     } finally { axios.post = post; axios.get = get; }
 });
 

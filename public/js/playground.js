@@ -20,6 +20,7 @@ let isProcessing = false;
 //      navigation, so no setInterval ticker leaks if the page is restored from
 //      bfcache or transitions inside an SPA shell.
 let activeAbortController = null;
+let requestGeneration = 0;
 const _origSendBtnText = (typeof document !== 'undefined' && document.getElementById('sendBtn')?.textContent) || 'Send';
 
 // ── Streaming orb clock (mirrors dashboard CAT_BREATHE_CLOCK) ─────────────
@@ -491,11 +492,17 @@ messageInput.addEventListener('keydown', (e) => {
 // any in-flight stream and tear down the cat loader so its setInterval ticker
 // is cleared before the document is detached.
 window.addEventListener('pagehide', () => {
+    requestGeneration++;
     if (activeAbortController) {
         try { activeAbortController.abort(); } catch (_) {}
         activeAbortController = null;
     }
     try { teardownStreamingMessage(); } catch (_) {}
+    stopOrbClock();
+    sendBtn.classList.remove('streaming');
+    sendBtn.textContent = _origSendBtnText;
+    isProcessing = false;
+    sendBtn.disabled = false;
 });
 
 // Paste support for clipboard images (Ctrl+V / Cmd+V)
@@ -653,14 +660,12 @@ function createAuditBadge(auditData) {
         bypass: { bg: 'rgba(148, 163, 184, 0.2)', border: 'rgba(148, 163, 184, 0.4)', icon: '⚪', text: 'Bypass' }
     };
     const badge = badgeColors[auditData.badge] || badgeColors.unverified;
-    const confidence = auditData.confidence ?? null;
-    const confDisplay = confidence !== null ? `${confidence}%` : '—';
     const extensions = auditData.extensionsVerified?.join(', ') || 'NYAN';
     
     const badgeEl = document.createElement('div');
     badgeEl.className = 'audit-badge';
     badgeEl.style.cssText = `background: ${badge.bg}; border: 1px solid ${badge.border}; border-radius: 0.5rem; padding: 0.25rem 0.5rem; font-size: 0.7rem; display: inline-flex; align-items: center; gap: 0.25rem; margin-bottom: 0.5rem; cursor: pointer;`;
-    badgeEl.title = `Confidence: ${confDisplay} | Extensions: ${extensions} | Passes: ${auditData.passCount || 1}`;
+    badgeEl.title = `Extensions: ${extensions} | Passes: ${auditData.passCount || 1}`;
     
     const iconSpan = document.createElement('span');
     iconSpan.textContent = badge.icon;
@@ -668,13 +673,8 @@ function createAuditBadge(auditData) {
     const textSpan = document.createElement('span');
     textSpan.textContent = badge.text;
     
-    const confSpan = document.createElement('span');
-    confSpan.style.opacity = '0.7';
-    confSpan.textContent = `(${confDisplay})`;
-    
     badgeEl.appendChild(iconSpan);
     badgeEl.appendChild(textSpan);
-    badgeEl.appendChild(confSpan);
     
     return badgeEl;
 }
@@ -918,6 +918,7 @@ function renderMarkdownContent(content) {
 }
 
 function addMessage(role, content, messageAttachments = [], auditData = null) {
+    if (role !== 'user') content = PlaygroundResponse.cleanAnswer(content);
     const welcome = messagesEl.querySelector('.welcome');
     if (welcome) welcome.remove();
     
@@ -1185,16 +1186,14 @@ function addStreamingMessage(opening) {
 // Single teardown path for the streaming bubble — guarantees the cat-loader
 // interval is cleared before the element is removed (no orphan setIntervals
 // on HTTP error / SSE error / network failure paths).
-function teardownStreamingMessage() {
-    const el = document.getElementById('streamingMessage');
+function teardownStreamingMessage(el = document.getElementById('streamingMessage')) {
     if (!el) return;
     if (el._catLoader) { el._catLoader.stop(); el._catLoader = null; }
     el._streamTextNode = null;
     el.remove();
 }
 
-function updateStreamingContent(token) {
-    const streamingEl = document.getElementById('streamingMessage');
+function updateStreamingContent(content, streamingEl = document.getElementById('streamingMessage')) {
     if (!streamingEl) return;
 
     // First token kills the cat loader — real content takes over.
@@ -1215,13 +1214,12 @@ function updateStreamingContent(token) {
         contentEl.appendChild(textNode);
         streamingEl._streamTextNode = textNode;
     }
-    textNode.data += token;
+    textNode.data = content;
 
     stickyScroll(messagesEl);
 }
 
-function finalizeStreamingMessage(fullContent, auditData) {
-    const streamingEl = document.getElementById('streamingMessage');
+function finalizeStreamingMessage(fullContent, auditData, streamingEl = document.getElementById('streamingMessage')) {
     if (!streamingEl) return;
 
     // Stop & detach the cat loader if it's still up (no tokens streamed).
@@ -1247,6 +1245,8 @@ function finalizeStreamingMessage(fullContent, auditData) {
     const oldFooter = streamingEl.querySelector('.sources-footer');
     if (oldFooter) oldFooter.remove();
     if (sourcesEl) contentEl.insertAdjacentElement('afterend', sourcesEl);
+    const pendingBadge = streamingEl.querySelector('.audit-badge-placeholder');
+    if (pendingBadge) pendingBadge.replaceChildren();
     
     if (auditData) {
         const badgePlaceholder = streamingEl.querySelector('.audit-badge-placeholder');
@@ -1377,6 +1377,7 @@ async function _resendAfterWarmup(payload) {
 }
 
 function _startWarmupPolling(payload) {
+    const generation = requestGeneration;
     const bar = document.getElementById('warmupStatusBar');
     const txt = document.getElementById('warmupStatusText');
     if (bar) bar.style.display = 'flex';
@@ -1389,7 +1390,7 @@ function _startWarmupPolling(payload) {
     const deadline = warmupStart + WARMUP_TOTAL_TIMEOUT_MS;
 
     _warmupPoller = setInterval(async () => {
-        if (!_warmupPoller) return;
+        if (!_warmupPoller || generation !== requestGeneration) return;
         if (Date.now() >= deadline) {
             _clearWarmupPoller();
             addMessage('assistant', '⚠️ Server unavailable — please refresh the page and try again.');
@@ -1397,7 +1398,7 @@ function _startWarmupPolling(payload) {
         }
         try {
             const res = await fetch('/api/playground/model-info');
-            if (res.ok && _warmupPoller) {
+            if (res.ok && _warmupPoller && generation === requestGeneration) {
                 _clearWarmupPoller();
                 await _resendAfterWarmup(payload);
             }
@@ -1408,6 +1409,7 @@ function _startWarmupPolling(payload) {
 
 async function sendMessage(_retryPayload = null) {
     if (isProcessing) return;
+    const generation = ++requestGeneration;
 
     const isRetry = _retryPayload !== null && !(_retryPayload instanceof Event);
 
@@ -1471,13 +1473,15 @@ async function sendMessage(_retryPayload = null) {
         console.log(`📂 Sending ${cachedFileHashes.length} cached file hash(es) for follow-up`);
     }
     
-    addStreamingMessage(pickOpeningFrame(message, savedAttachments));
+    if (generation !== requestGeneration) return;
+    const streamingEl = addStreamingMessage(pickOpeningFrame(message, savedAttachments));
 
     // Fresh AbortController per request — wired into both the Stop button and
     // the pagehide listener so any teardown path (user-initiated or browser-
     // initiated) cancels the fetch and triggers the catch handler that clears
     // the cat-loader interval.
-    activeAbortController = new AbortController();
+    const controller = new AbortController();
+    activeAbortController = controller;
     sendBtn.disabled = false;          // re-enable so Stop is clickable
     sendBtn.innerHTML = `<span class="s-aura"></span><span class="s-core"><span class="s-symbol">☯️</span></span>`;
     sendBtn.classList.add('streaming');
@@ -1488,12 +1492,17 @@ async function sendMessage(_retryPayload = null) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
-            signal: activeAbortController.signal
+            signal: controller.signal
         });
+        if (controller.signal.aborted || generation !== requestGeneration) {
+            teardownStreamingMessage(streamingEl);
+            return;
+        }
         
         if (!res.ok) {
             teardownStreamingMessage();
             const errorData = await res.json().catch(() => ({}));
+            if (controller.signal.aborted || generation !== requestGeneration) return;
             if (res.status === 503 && errorData.code === 'warming_up') {
                 const retryCount = (payload._retryCount || 0) + 1;
                 if (!payload._warmupStartTime) {
@@ -1507,7 +1516,9 @@ async function sendMessage(_retryPayload = null) {
                     addMessage('assistant', `🐱 Still warming up — will retry automatically in 5 seconds…`);
                     isProcessing = false;
                     payload._retryCount = retryCount;
-                    setTimeout(() => sendMessage(payload), 5000);
+                    setTimeout(() => {
+                        if (!controller.signal.aborted && generation === requestGeneration) sendMessage(payload);
+                    }, 5000);
                 }
             } else {
                 addMessage('assistant', errorData.reply || 'An error occurred. Please try again.');
@@ -1518,121 +1529,78 @@ async function sendMessage(_retryPayload = null) {
         }
         
         const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let fullContent = '';
-        let auditData = null;
-        let sawDone = false;
-        let draftAnswerId = null;
-
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-            
-            for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const jsonStr = line.slice(6).trim();
-                    if (!jsonStr || jsonStr === '[DONE]') continue;
-                    
-                    try {
-                        const data = JSON.parse(jsonStr);
-                        
-                        if (data.type === 'draft') {
-                            draftAnswerId = data.answerId;
-                            const bubble = document.getElementById('streamingMessage');
-                            if (bubble) {
-                                bubble.dataset.answerId = draftAnswerId;
-                                const badge = bubble.querySelector('.audit-badge-placeholder');
-                                if (badge) {
-                                    badge.textContent = 'Unverified draft — audit pending';
-                                    badge.setAttribute('role', 'status');
-                                }
-                            }
-                        } else if (data.type === 'draft-token') {
-                            if (draftAnswerId && data.answerId === draftAnswerId) {
-                                updateStreamingContent(data.content);
-                                fullContent += data.content;
-                            }
-                        } else if (data.type === 'thinking') {
-                            updateThinkingStage(data.stage);
-                            if (draftAnswerId) {
-                                const badge = document.querySelector('#streamingMessage .audit-badge-placeholder');
-                                if (badge) badge.textContent = `Unverified draft — ${data.stage}`;
-                            }
-                        } else if (data.type === 'audit') {
-                            auditData = data.audit;
-                        } else if (data.type === 'token') {
-                            updateStreamingContent(data.content);
-                            fullContent += data.content;
-                        } else if (data.type === 'done') {
-                            sawDone = true;
-                            fullContent = data.fullContent || fullContent;
-                            if (data.replacesDraft && data.corrected) fullContent = '**Draft revised after audit.**\n\n' + fullContent;
-                            finalizeStreamingMessage(fullContent, auditData);
-                            
-                            conversationHistory.push({ role: 'assistant', content: fullContent, audit: auditData });
-                            saveConversationHistory();
-                            
-                            if (auditData) {
-                                console.log(`🌊 Streaming: ${auditData.verdict} (${auditData.confidence}% confidence, ${auditData.passCount} passes)`);
-                            }
-                        } else if (data.type === 'error') {
-                            sawDone = true; // terminal — prevents post-loop fallback from double-handling
-                            teardownStreamingMessage();
-                            addMessage('assistant', data.message || 'An error occurred.');
-                        }
-                    } catch (e) {
-                        console.warn('SSE parse error:', e);
-                    }
-                }
-            }
-        }
-
-        // A provisional answer is never saved as a completed, audited response.
-        if (!sawDone) {
-            if (fullContent && !draftAnswerId) {
-                finalizeStreamingMessage(fullContent, auditData);
-                conversationHistory.push({ role: 'assistant', content: fullContent, audit: auditData });
+        const stream = new PlaygroundResponse.PlaygroundStream(data => {
+            // A cancelled/cleared conversation cannot update a later request.
+            if (controller.signal.aborted || activeAbortController !== controller) return;
+            if (data.type === 'content') {
+                updateStreamingContent(data.content, streamingEl);
+            } else if (data.type === 'draft') {
+                streamingEl.dataset.answerId = data.answerId;
+                const badge = streamingEl.querySelector('.audit-badge-placeholder');
+                badge.textContent = 'Unverified draft — audit pending';
+                badge.setAttribute('role', 'status');
+            } else if (data.type === 'thinking') {
+                updateThinkingStage(data.stage);
+            } else if (data.type === 'done') {
+                finalizeStreamingMessage(data.fullContent, data.audit, streamingEl);
+                conversationHistory.push({ role: 'assistant', content: data.fullContent, audit: data.audit });
                 saveConversationHistory();
-            } else {
-                teardownStreamingMessage();
-                addMessage('assistant', 'The response ended before verification completed. The incomplete draft was discarded.');
+            } else if (data.type === 'error') {
+                teardownStreamingMessage(streamingEl);
+                addMessage('assistant', data.message || 'An error occurred.');
             }
+        });
+        try {
+            while (!stream.terminal) {
+                const { done, value } = await reader.read();
+                if (controller.signal.aborted || activeAbortController !== controller) {
+                    teardownStreamingMessage(streamingEl);
+                    return;
+                }
+                if (done) break;
+                stream.push(value);
+            }
+            stream.finish();
+        } finally {
+            // Terminal application events end the response; don't wait for a
+            // proxy to close the transport or leave an unread stream attached.
+            await reader.cancel().catch(() => {});
+            reader.releaseLock();
         }
 
     } catch (err) {
         // User-initiated abort (Stop button / pagehide): tear down silently —
         // no error bubble, no toast. The loader interval is cleared by
         // teardownStreamingMessage so nothing leaks.
-        if (err && (err.name === 'AbortError' || activeAbortController?.signal?.aborted)) {
+        if (err && (err.name === 'AbortError' || controller.signal.aborted)) {
             console.log('🛑 Stream aborted by user');
-            teardownStreamingMessage();
+            teardownStreamingMessage(streamingEl);
         } else {
             console.error('Streaming error:', err);
-            teardownStreamingMessage();
+            teardownStreamingMessage(streamingEl);
             const isNetworkError = !navigator.onLine || err.name === 'TypeError' || err.message?.includes('Failed to fetch');
-            const errorMsg = isNetworkError
+            const errorMsg = err.code === 'PLAYGROUND_STREAM_INCOMPLETE' ? err.message : isNetworkError
                 ? 'Connection lost. Please check your internet and try again.'
                 : 'The server encountered an issue. Please try again in a moment.';
-            addMessage('assistant', errorMsg);
+            if (activeAbortController === controller) addMessage('assistant', errorMsg);
         }
     } finally {
-        stopOrbClock();
-        activeAbortController = null;
-        sendBtn.classList.remove('streaming');
-        sendBtn.textContent = _origSendBtnText;
+        if (activeAbortController === controller) {
+            stopOrbClock();
+            activeAbortController = null;
+            sendBtn.classList.remove('streaming');
+            sendBtn.textContent = _origSendBtnText;
+            if (!_warmupPoller) {
+                isProcessing = false;
+                sendBtn.disabled = false;
+                messageInput.focus();
+            }
+        }
     }
     
     // Sticky-aware: only follow the tail if the user hasn't scrolled up to read.
     setTimeout(() => stickyScroll(messagesEl), 100);
 
-    isProcessing = false;
-    sendBtn.disabled = false;
-    messageInput.focus();
 }
 
 // Clear history handler (can be called from UI or console)
@@ -1640,19 +1608,15 @@ async function clearNyanHistory() {
     console.log('🧹 CLEARHISTORY CALLED - Starting conversation clear...');
     
     _clearWarmupPoller();
+    const generation = ++requestGeneration;
+    if (activeAbortController) activeAbortController.abort();
+    activeAbortController = null;
+    stopOrbClock();
+    sendBtn.classList.remove('streaming');
+    sendBtn.textContent = _origSendBtnText;
     
     // Set flag to prevent auto-hydration
     shouldSkipHydration = true;
-    
-    // 🗑️ NUKE: Call server to clear DataPackage + session (full privacy)
-    try {
-        const nukeRes = await fetch('/api/playground/nuke', { method: 'DELETE' });
-        if (nukeRes.ok) {
-            console.log('🗑️ Server session nuked - DataPackage cleared');
-        }
-    } catch (e) {
-        console.warn('⚠️ Server nuke failed (offline?):', e.message);
-    }
     
     // Clear in-memory arrays
     conversationHistory = [];
@@ -1732,9 +1696,20 @@ async function clearNyanHistory() {
     messageInput.value = '';
     messageInput.style.height = '44px';
     
-    // Reset processing state
-    isProcessing = false;
-    sendBtn.disabled = false;
+    // Clear the UI immediately, but do not let a new request race the server's
+    // session reset. A second clear invalidates this operation's completion.
+    isProcessing = true;
+    sendBtn.disabled = true;
+    try {
+        await fetch('/api/playground/nuke', { method: 'DELETE' });
+    } catch (e) {
+        console.warn('⚠️ Server nuke failed (offline?):', e.message);
+    } finally {
+        if (generation === requestGeneration) {
+            isProcessing = false;
+            sendBtn.disabled = false;
+        }
+    }
     
     console.log('🧹 Conversation cleared - fresh start! State completely reset.');
 }

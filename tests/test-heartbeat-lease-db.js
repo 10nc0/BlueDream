@@ -1,5 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
+require('./helpers/require-disposable-postgres').assertDisposablePostgres({ scope: 'heartbeat lease database test' });
 const { createPool, getActiveResolution } = require('../lib/db-resolver');
 const { Worker } = require('node:worker_threads');
 const { HeartbeatLease } = require('../lib/heartbeat-lease');

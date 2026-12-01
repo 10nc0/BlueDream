@@ -576,6 +576,20 @@ function registerPipeRoutes(app, deps) {
 
         const newestTs = messages.length > 0 ? messages[0].timestamp : null;
         const oldestTs = messages.length > 0 ? messages[messages.length - 1].timestamp : null;
+        // This read is already authorized for exactly one tenant/book. Never
+        // return source URLs, private staging keys, sender identities or tokens.
+        const deliveryRows = await pool.query(`SELECT id AS entry_index,status,
+            delivery_state->>'disposition' AS disposition,
+            delivery_state->>'recoveryDeadline' AS recovery_deadline,
+            delivery_state->>'gap'='true' AS has_gap,
+            delivery_state->'failure' AS failure,
+            CASE delivery_state->'staged'->>'state'
+                WHEN 'ready' THEN 'retained'
+                WHEN 'deleted' THEN 'expired_or_delivered'
+                ELSE 'not_staged' END AS media_recovery,
+            delivery_state->'staged'->>'state' AS temporary_media_state
+            FROM core.message_queue WHERE delivery_state->'entry'->>'book'=$1
+            ORDER BY id DESC LIMIT $2`, [`${tenantSchema}:${fractalIdParam}`, limit]);
 
         res.json({
             book: book.name,
@@ -585,6 +599,7 @@ function registerPipeRoutes(app, deps) {
                 media_note: 'media_ipfs_cid is verifiable against content_hash in core.message_ledger. media_ipfs_gateway_url is a convenience URL for direct access. media_url is a Discord CDN URL and may expire.'
             },
             messages,
+            delivery_status: deliveryRows.rows,
             total: messages.length,
             hasMore,
             cursor: { newest: newestTs, oldest: oldestTs }

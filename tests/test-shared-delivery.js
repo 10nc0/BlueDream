@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const Module = require('node:module');
 const axios = require('axios');
 const { DeliveryCoordinator, OrderedInpipe, deliveryContext } = require('../lib/ordered-inpipe');
 const { processQueuedMessage } = require('../lib/packet-queue');
@@ -66,6 +67,89 @@ test('generic HTTP receipts and frozen destinations survive a restart without re
             { outpipes_user: [{ type: 'webhook', url: 'https://example.com/reconfigured' }] }));
         assert.equal(posts, 1);
     } finally { axios.post = original; }
+});
+
+test('email attaches supplied bytes without a ledger URL and does not resend after archive retry', async () => {
+    const queue = new DeliveryCoordinator({});
+    queue.checkpoint = async (row, state) => { row.delivery_state = structuredClone(state); };
+    const row = { id: 12, delivery_state: {} };
+    const media = Buffer.from('exact-media-bytes');
+    const originalLoad = Module._load;
+    const originalKey = process.env.RESEND_API_KEY;
+    let sends = 0, sentParams;
+    process.env.RESEND_API_KEY = 'fixture-resend-key';
+    Module._load = function (request, parent, isMain) {
+        if (request === 'resend') return {
+            Resend: class {
+                constructor(key) { assert.equal(key, 'fixture-resend-key'); }
+                get emails() {
+                    return { send: async params => {
+                        sends++;
+                        sentParams = params;
+                        return { data: { id: 'fixture-email-receipt' } };
+                    } };
+                }
+            }
+        };
+        return originalLoad.call(this, request, parent, isMain);
+    };
+    const { routeUserOutput } = require('../lib/outpipes/router');
+    const capsule = { sender: 'fixture', text: 'photo', media_url: null, book_name: 'fixture' };
+    const options = {
+        isMedia: true,
+        mediaBuffer: media,
+        mediaContentType: 'video/mp4',
+        mediaFilename: '../private/clip.mp4'
+    };
+    const book = { outpipes_user: [{ type: 'email', to: 'fixture@example.test' }] };
+    try {
+        await assert.rejects(queue.run(row, async () => {
+            await routeUserOutput(capsule, options, book);
+            throw Error('fixture ledger/archive write failed');
+        }), /fixture ledger\/archive write failed/);
+        assert.equal(sends, 1);
+        assert.equal(sentParams.attachments.length, 1);
+        assert.equal(sentParams.attachments[0].filename, 'clip.mp4');
+        assert.equal(sentParams.attachments[0].contentType, 'video/mp4');
+        assert.deepEqual(sentParams.attachments[0].content, media);
+        assert.match(sentParams.html, /Media attached/);
+        assert.doesNotMatch(sentParams.html, /view in Discord ledger/);
+        assert.equal(row.delivery_state.deliveries['outpipe:0'].state, 'done');
+
+        await queue.run(row, () => routeUserOutput(capsule, options, book));
+        assert.equal(sends, 1, 'confirmed email must not repeat when the archive is retried');
+    } finally {
+        Module._load = originalLoad;
+        if (originalKey === undefined) delete process.env.RESEND_API_KEY;
+        else process.env.RESEND_API_KEY = originalKey;
+    }
+});
+
+test('email does not report media delivery success when required bytes are missing', async () => {
+    const queue = new DeliveryCoordinator({});
+    queue.checkpoint = async (row, state) => { row.delivery_state = structuredClone(state); };
+    const row = { id: 13, delivery_state: {} };
+    const originalLoad = Module._load;
+    let sends = 0;
+    Module._load = function (request, parent, isMain) {
+        if (request === 'resend') return {
+            Resend: class {
+                get emails() { return { send: async () => { sends++; return { data: { id: 'unexpected' } }; } }; }
+            }
+        };
+        return originalLoad.call(this, request, parent, isMain);
+    };
+    try {
+        const { routeUserOutput } = require('../lib/outpipes/router');
+        await assert.rejects(queue.run(row, () => routeUserOutput(
+            { text: 'missing media', media_url: null },
+            { isMedia: true },
+            { outpipes_user: [{ type: 'email', to: 'fixture@example.test' }] }
+        )), /media bytes are unavailable/);
+        assert.equal(sends, 0);
+    } finally {
+        Module._load = originalLoad;
+    }
 });
 
 test('outbox dispatch requires owned work and a matching book snapshot', async () => {

@@ -138,6 +138,17 @@ class ThothBot {
         }
     }
 
+    async fetchAttachment(threadId,messageId,attachmentId,marker=null) {
+        if (!this.isReady()) throw new Error('Thoth bot not initialized');
+        const thread=await this.client.channels.fetch(threadId);
+        const message=await thread.messages.fetch({message:messageId,force:true,cache:false});
+        if (marker && !message.content.includes(marker))
+            throw Object.assign(new Error('Attachment marker mismatch'),{code:'INPIPE_MEDIA_CORRUPT'});
+        const attachment=message.attachments.get(attachmentId);
+        if (!attachment) throw Object.assign(new Error('Attachment no longer exists'),{code:'INPIPE_MEDIA_EXPIRED'});
+        return {url:attachment.url,size:attachment.size,contentType:attachment.contentType};
+    }
+
     isReady() {
         return this.ready && this.client !== null;
     }

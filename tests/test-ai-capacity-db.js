@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { Pool } = require('pg');
+require('./helpers/require-disposable-postgres').assertDisposablePostgres({ scope: 'AI capacity database test' });
 const { resolveDatabase } = require('../lib/db-resolver');
 const resolved = resolveDatabase({ skipHandshake: true });
 const db = new Pool(resolved.source === 'DATABASE_URL'

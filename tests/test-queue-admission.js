@@ -29,7 +29,7 @@ test('admission only acknowledges after the transaction commits, with same-batch
     let acknowledged = false;
     const first = admit(coordinator, item, identity(item)).then(value => { acknowledged = true; return value; });
     const duplicate = admit(coordinator, item, identity(item));
-    t.mock.timers.tick(5);
+    t.mock.timers.tick(50);
     await reached;
     assert.equal(acknowledged, false);
     commit();
@@ -53,7 +53,7 @@ test('temporary waiting capacity and deadline are bounded without accepting expi
         return admit(coordinator, item, identity(item))
             .then(value => ({ accepted: true, value }), error => ({ accepted: false, code: error.code }));
     });
-    t.mock.timers.tick(5);
+    t.mock.timers.tick(50);
     await reached;
     t.mock.timers.tick(5000);
     release();
@@ -70,6 +70,6 @@ test('a failed transaction rejects the entire batch instead of acknowledging unc
     };
     const item = packet(1);
     const result = admit(coordinator, item, identity(item)).then(() => null, error => error.code);
-    t.mock.timers.tick(5);
+    t.mock.timers.tick(50);
     assert.equal(await result, '08006');
 });

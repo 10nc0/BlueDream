@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const express = require('express');
 const twilio = require('twilio');
+require('./helpers/require-disposable-postgres').assertDisposablePostgres({ scope: 'inpipe burst database test' });
 const { createPool } = require('../lib/db-resolver');
 const { OrderedInpipe } = require('../lib/ordered-inpipe');
 const schema = `burst_fixture_${process.pid}_${Date.now()}`;

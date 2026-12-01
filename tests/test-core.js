@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
+require('./helpers/require-disposable-postgres').assertDisposablePostgres({ scope: 'core database and API integration test' });
+
 process.env.FRACTAL_SALT = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
 process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-session-secret-minimum-32-chars-long-ok';
 
@@ -18,8 +20,8 @@ const { DiscordOutpipe } = require('../lib/outpipes/discord');
 const { WebhookOutpipe } = require('../lib/outpipes/webhook');
 const { EmailOutpipe } = require('../lib/outpipes/email');
 
-const PORT = process.env.PORT || 5000;
-const HOST = 'localhost';
+const PORT = process.env.TEST_CORE_PORT || process.env.PORT || 5000;
+const HOST = process.env.TEST_CORE_HOST || 'localhost';
 const REQUEST_TIMEOUT_MS = 30000;
 
 const TEST_TS = Date.now();

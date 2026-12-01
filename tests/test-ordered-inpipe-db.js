@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const axios = require('axios');
+require('./helpers/require-disposable-postgres').assertDisposablePostgres({ scope: 'ordered inpipe database test' });
 const { createPool } = require('../lib/db-resolver');
 const { OrderedInpipe, deliveryContext } = require('../lib/ordered-inpipe');
 const { processQueuedMessage } = require('../lib/packet-queue');
@@ -34,10 +35,20 @@ const pool = {
     }
 };
 const queue = new OrderedInpipe(pool), competitor = new OrderedInpipe(pool);
+// These are historical/legacy coordinator fixtures. Modern admissions run the
+// three-phase executor in test-flood-inpipe-db; do not accidentally exercise
+// modern explicit book-switch semantics while asserting old quarantine rules.
+const legacyEnqueue = queue.enqueue.bind(queue);
+queue.enqueue = async (...args) => {
+    const accepted = await legacyEnqueue(...args);
+    if (accepted.id) await pool.query(`UPDATE core.message_queue
+        SET payload=payload #- '{acceptance,flow}' WHERE id=$1`,[accepted.id]);
+    return accepted;
+};
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
 const deps = { pool, logger, constants: { HERMES_TOKEN: 'isolated-fixture-token' } };
 const published = [];
-const originalPost = axios.post, originalPatch = axios.patch;
+const originalPost = axios.post, originalPatch = axios.patch, originalGet = axios.get;
 let releaseVideo, videoEntered;
 let inject429 = false;
 let subscriberEntered, releaseSubscriber;
@@ -236,6 +247,9 @@ async function run() {
         assert.deepEqual(published, ['line video', 'line next']);
         await clear();
 
+        // Inline subscriber uploads need actual bytes, not a live CDN request.
+        axios.get = async () => ({ status: 200, data: Buffer.from('fixture-video'),
+            headers: { 'content-type': 'video/mp4' } });
         // Successful router admission uses real SQL, never an immediate sender.
         const file = require.resolve('../lib/outpipes/router');
         const nativeRequire = createRequire(file), module = { exports: {} };
@@ -290,7 +304,7 @@ async function run() {
         throw error;
     } finally {
         releaseVideo?.(); releaseSubscriber?.();
-        axios.post = originalPost; axios.patch = originalPatch;
+        axios.post = originalPost; axios.patch = originalPatch; axios.get = originalGet;
         await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE; DROP SCHEMA IF EXISTS ${tenant} CASCADE`);
         await db.end();
     }

@@ -16,6 +16,8 @@ order, enforces the exact 10,000-packet pending/processing cap and atomically
 records provider identities. It no longer holds that gate for a separate series
 of database roundtrips for every photo. Indexes cover modern and legacy
 idempotency lookups and active backlog counts.
+Small arrivals coalesce for at most 50ms; a full batch proceeds without that wait.
+This avoids tiny transactions while the rest of a burst is still arriving.
 
 The temporary admission buffer is bounded to 2,048 waiting packets per pool,
 with a five-second waiting deadline. It is NOT durable acceptance: a 200 response
@@ -65,7 +67,8 @@ Before, three competing execution paths could publish: ingestion, immediate
 outbox send, and legacy outbox polling. Now there is **one claim implementation,
 one lease table, one fencing implementation, and one receipt/retry/hold state
 machine**. Provider adapters only format and transport payloads. No new queue
-table, dependency or publishing endpoint was added.
+table, broker, channel or storage dependency was added. Failed media reuses the
+existing limbo thread through the canonical Hermes publisher and Thoth reader.
 
 Every new accepted event has an immutable acceptance ID/time inside its existing
 queue payload. Repeated provider IDs deduplicate before admission; distinct events
@@ -78,7 +81,11 @@ checkpointed; retrying does not rebind them to a new timestamp or configuration.
 Webhook/agent ordering is scoped to the authenticated tenant/book (claimed sender
 fields cannot create a separate order lane). Outbox admissions are scoped by
 tenant/book/sender; their deduplication identity also includes tenant/book.
-WA/LINE retain conservative per-channel sender ordering across book switches.
+WA/LINE serialize short routing decisions per channel/sender, not slow delivery.
+The latest preceding accepted route supplies affinity for ordinary follow-ups,
+including LINE platform IDs. A join code overrides it. The registry record is
+revalidated, and each packet then freezes its own snapshot. Queue IDs, not equal
+timestamps or a later retry, decide that affinity.
 
 Queue IDs define **durable accepted ingress order**, assigned in an atomic
 acceptance transaction. Media priority and timestamps do not determine delivery.
@@ -86,13 +93,26 @@ Provider identity deduplication commits with acceptance, so a failed/full enqueu
 does not consume the provider ID. Completed queue records cover provider retry
 windows, including Twilio's.
 
-A conversation is conservatively a channel plus sender identity, spanning that
-sender's books. A book switch therefore finishes before the next attachment.
-Different senders are independent, with two workers per process and no more than
-four active queue leases across app instances.
+New acceptance payloads carry `flow: 2`. Short `route` and `deliver` phases use
+the existing queue. Different books prepare/deliver concurrently; deferred media
+recovery can overlap its own book's successors. Delivery gates are book-local across senders: different
+resolved books are independent even for the same sender. A valid explicit book
+switch can supersede a failed routing barrier without replaying that original.
+Unresolved ordinary routing is retained rather than guessed.
+
+The book-scoped reference is `(book, accepted ingress ID)`. Its numeric component
+is monotonic and immutable, **not a dense per-book count**: other books/notices
+can consume intervening IDs. This preserves accepted order even when independent
+routing lookups finish at different times.
+
+Default local capacity is four workers, configurable from one to four through
+worker dependency options. Database claims enforce four active leases across
+replicas and at most two resolved active entries per book. Short routing phases
+do not incur publication pacing. Claim eligibility groups route/book heads once
+instead of comparing every candidate with every older packet.
 
 Hashtags are ordinary message text in this bridge, not a mutable “current group”
-variable. A burst such as `#A, A1, A2, video A, #B, B1` stays in that order.
+variable. A burst such as `#A, A1, A2, video A, #B, B1` keeps its accepted logical order.
 No delayed attachment inherits tags or routing from whichever hashtag is current
 when its download finishes. Routing and destination snapshots are persisted
 before expensive processing and reused on retries.
@@ -107,7 +127,10 @@ webhook from a timestamp alone. Archive `sent_at` retains the provider time;
 
 Every claim has an expiring fencing token. Renewals run while work is active;
 publication checkpoints and completion require the same unexpired token.
-Preparing an attachment does not release the sender's head-of-line position.
+Every foreground phase has a **20-second total deadline**. Transports also have
+bounded timeouts and receive its cancellation signal. Late work loses publication
+authority. A media work slot stays held until real work settles, even when the
+foreground deadline already released the queue lease.
 Remote attachment downloads have a 25 MiB maximum and bounded network retries;
 Discord uploads are bounded too. Buffers are not serialized into the queue.
 
@@ -118,20 +141,76 @@ Discord Bot sends also carry an enforced nonce, but the nonce's short dedupe
 window is **not** relied upon for long-term exactly-once delivery.
 
 An expired preparation lease can be reclaimed. An expired `started` send,
-ambiguous network/5xx result, or successful send whose receipt could not be
-persisted is held as `failed`. It is **not** blindly retried. Explicit rejections
-of a single Discord message can retry. Discord subscriber chunks have individual
-receipts: a 429 honors `retry_after` and retries only the rejected chunk, not
-earlier accepted chunks. Long rate-limit delays use a durable retry deadline and
-release the active lease. Unknown outcomes for any chunk still hold the sender.
+ambiguous network/5xx result, or missing receipt write is **unconfirmed**, never
+blindly replayed. Other untouched destinations can still get their first attempt.
+An explicit rejection establishes non-delivery. Discord chunks have independent
+receipts; 429 cooldowns persist across replicas and do not replay accepted chunks.
 
-Preparation failures retry at most three times with backoff. Exhaustion retains
-the row and holds subsequent messages from that sender. No failed media is
-silently replaced with a text-only success. Other senders continue.
-The worker logs `Inpipe HOLD queue=...` when it holds a conversation. Operators
-can inspect `status`, `last_error`, `lease_until`, `delivery_state`, and the
-same-sender successors in `core.message_queue`. Failed records are not
-automatically deleted, and manually resolved records retain their error trail.
+After one failed/timed-out attempt, the shared disposition helper persists a
+gap and releases ready successors. Known non-delivery retries at most eight
+times, with 5/10/20/40/80/160/300-second capped backoff, honoring longer provider
+cooldowns. The immutable deadline is **30 minutes from original acceptance**,
+not a foreground wait. A claim sweep escalates overdue recovery even if its next
+retry is later. Stopped workers cannot enforce a wall-clock promise: they preserve
+the overdue deadline and escalate on return, rather than resetting it.
+
+Physical arrival can be 1,2,4,5,6,7 followed by “Late arrival — original entry #3”.
+The logical index and Ref do not change. Notices distinguish delayed, unconfirmed
+and unrecoverable media; they use independent accepted packets/receipts and one
+bounded foreground attempt. Failed notice admission is repaired from durable
+gap state. Neither a notice failure nor uncertainty becomes an indefinite blocker.
+
+Ledger, subscribers and archive failures are isolated. Confirmed receipts prevent
+reposts. Archive retries may backfill a missing confirmed media URL, never body,
+proof or posted Discord history. Logs include sanitized stage, HTTP/provider code,
+retry/recovery timing and disposition. Minute summaries include pending, active,
+held, gap, blocked, overdue and oldest-wait metrics. The authenticated book-read
+API exposes book-scoped delivery status, never private object keys or credentials.
+Legacy payloads keep their conservative replay policy; existing held originals
+are not automatically replayed.
+
+### Temporary media retention
+
+- **Reuse the existing `LIMBO_THREAD_ID`**, not another bucket/channel. Hermes
+  uploads using the existing multipart publisher; Thoth reads attachment IDs to
+  resolve fresh signed URLs. Confirm limbo's service-only visibility before rollout.
+- Healthy media goes directly to its book. A confirmed book attachment is reused
+  for retries; it is never copied to limbo or deleted as temporary media.
+- A failed/stalled book upload opens its durable gap first, rotates the fencing
+  token, and gets one bounded recovery attempt to retain the already-retrieved
+  bytes in limbo. Ready successors need not wait for that retention attempt.
+  Foreground and recovery attempts are each capped at 20 seconds. Limbo receipts
+  and original book receipts are separate; an ambiguous limbo upload is never
+  blindly repeated or confused with an uncertain customer delivery.
+- Restart recovery stores channel/message/attachment IDs, hash and type, not an
+  expiring URL. If limbo also fails before receipt confirmation, file retention
+  is unconfirmed—not a claimed recoverable copy. Indices and source references
+  remain available for explicit recovery/reconciliation.
+- Limits: **25 MiB/file, 256 MiB/tenant, 1 GiB aggregate**. Database-serialized
+  reservations protect limbo quotas across replicas. Confirmed canonical book
+  copies do not consume temporary-storage quota. Four process-local media slots
+  bound primary input buffers to 100 MiB at the file limit, plus stream/SDK copies;
+  RSS is not claimed to equal that primary-byte limit.
+- Opaque tenant-scoped keys retain SHA-256, size, MIME, safe filename and expiry.
+  Common image/video/PDF signatures are checked and HTML is rejected. Reads
+  verify tenant, digest and size before forwarding.
+- Retain temporary copies for **24 hours from reservation**, independently of
+  30-minute escalation. Delete confirmed limbo copies sooner after all required
+  delivery/archive is confirmed. Cleanup uses the canonical lease, excludes live
+  attempts, and never deletes canonical book messages. An unknown limbo receipt
+  retains quota/evidence for reconciliation instead of guessing what to delete.
+  Discord outages/permissions can delay physical cleanup past its target; the
+  state remains visible and retryable, not silently declared deleted.
+
+Discord chunk payloads are frozen per destination before the first publication.
+Recovery cannot re-split a longer late-arrival heading underneath existing chunk
+receipts. Late status is communicated through the independent gap/recovery notice
+and entry state instead of rewriting confirmed chunks. The webhook ledger uses
+the same flow-2 single-attempt, abort-signal and persisted-cooldown policy as the
+other Discord transports; legacy callers retain their existing retry behavior.
+- After seven days, confirmed queue records compact duplicated payload/configuration
+  and cached proof copies, retaining entry, route affinity, Ref, receipts and failure
+  history. Canonical book/proof history is untouched.
 
 ### Operator disposition
 
@@ -144,25 +223,28 @@ automatically deleted, and manually resolved records retain their error trail.
    evidence/reason, and explicitly requeue that item. Preserve routing and Ref.
 4. For terminal media failure, repair the source and explicitly retry, or record
    an operator-approved skip with a reason. Never quietly delete the row.
-   A skip closes that queue item and releases its successor; it does not fabricate
+    Forward progress no longer requires a skip: the durable gap releases successors.
+    An approved skip closes only that original; it does not fabricate
    an archive/media delivery or rewrite posted Discord/ledger history.
 
-Held items intentionally require intervention rather than indefinite automatic
-retries. An administrator recovery UI is a separate follow-up.
+Unconfirmed originals require reconciliation rather than blind replay.
+The administrator recovery UI remains a separate follow-up.
 
 Pending-book media is held rather than consumed as an activation-only message.
 Uncertain activation side effects also require reconciliation. Retries consult
 persisted book snapshots before mutable lookups. Missing media, missing books,
 missing destinations and missing Discord receipts do not count as delivery.
 
-Discord subscribers receive explicit attachment links instead of downloading
-and uploading the ledger CDN video again. Destinations that need bytes share
-one bounded fetch per attempt; a failed fetch does not become text-only success.
+Discord subscribers keep image previews from the ledger CDN, while videos are
+uploaded as attachments so Discord can render its native inline player. The live
+WhatsApp path reuses the already-downloaded video bytes; queued outbox delivery
+can fetch the Discord CDN copy. Destinations that need bytes share one bounded
+fetch per attempt; a failed fetch does not become text-only success.
 
 ## Rollout and verification
 
-The additive migration adds queue metadata/indexes; it does not rewrite messages
-or ledger history. **Drain/stop every legacy ingestion worker before enabling the
+Existing additive migrations supply the metadata/indexes; this version needs no
+new schema DDL. **Drain/stop every incompatible ingestion worker before enabling the
 new processor.** A rolling mix with old, unfenced media-first workers cannot
 provide the new ordering guarantee. Drain or explicitly reconcile existing
 legacy outbox jobs for the same Discord destinations too; late legacy jobs must
@@ -176,11 +258,29 @@ have been sent by the removed immediate path. Preserve those records and reconci
 them before admitting replacements to the shared queue. This is not proof that an
 old send failed. Successful and previously failed history is not rewritten.
 
-Do not enable the development processor to test this change. Run
-`npm run test:inpipe:db` for isolated PostgreSQL schemas with fake Discord/media.
+Do not enable the development processor to test this change. Prefer
+`npm run test:inpipe:isolated -- --benchmark`: it owns disposable local PostgreSQL,
+overrides ambient DB configuration, disables external IPFS pinning, and uses
+signed local HTTP intake plus fake media/transports/storage. It exercises 20
+senders × 30 entries, source expiry/restart recovery, controlled 20-second
+deadlines, receipt-write failure, unknown sends, quotas and cleanup. The benchmark
+compares the pre-change committed coordinator under the same workload.
+
+The older `npm run test:inpipe:db` uses isolated schemas in the configured database
+and historical legacy-policy fixtures; never point it at production.
 It verifies real claim SQL and active-book handlers, slow video, competing workers,
 archive order, duplicate acceptance, rate limits, receipt recovery, ambiguous
 sends, terminal failures, fencing and the shared concurrency cap. No paid
 Twilio/Discord live messaging test has been performed. Shared-delivery tests also
 exercise LINE preparation, agent/webhook delivery, outbox admission versus
 competing claims, slow-video fan-out, same-text distinct events and legacy holds.
+
+Before publishing: confirm limbo permissions, provider retry settings and actual
+POST reachability; stop incompatible workers; review held originals separately.
+A read-only HEAD request on 2026-12-01 reached `nyanbook.io` through Cloudflare:
+`404`, `server: cloudflare`, `cf-cache-status: DYNAMIC`. Proxying is confirmed for
+that path; POST challenge/rate rules are not. The connected Twilio configuration
+read returned 401, so retry settings remain **unverified**, not absent. No connector
+credentials, Cloudflare rules or customer packets were changed.
+
+No unit test or short load run establishes a 99.99% delivery SLA.
