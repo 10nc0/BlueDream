@@ -15,16 +15,7 @@
 
 const { parse } = require('../utils/fractal-id');
 
-let passed = 0, failed = 0;
-
-function test(label, fn) {
-    try { fn(); console.log(`  \u2705  ${label}`); passed++; }
-    catch (e) { console.log(`  \u274C  ${label}\n      ${e.message}`); failed++; }
-}
-function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
-function assertEqual(a, b, msg) {
-    if (a !== b) throw new Error(msg || `expected ${JSON.stringify(a)} === ${JSON.stringify(b)}`);
-}
+const { test, assert, assertEqual, finish } = require('./helpers/sync-test-harness').createSyncTestHarness();
 
 // ── Mirrors the exact guard logic now in pipe.js ─────────────────────────────
 // Inline here so the test is self-contained and doesn't depend on an HTTP
@@ -101,5 +92,4 @@ test('bridge_t3_aabbccddeeff — type=bridge, tenantId=3', () => {
     assertEqual(p.tenantId, 3);
 });
 
-console.log(`\n\u2728 Total: ${passed} passed, ${failed} failed\n`);
-process.exit(failed > 0 ? 1 : 0);
+finish();

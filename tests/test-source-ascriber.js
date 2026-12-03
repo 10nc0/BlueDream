@@ -13,6 +13,7 @@
 'use strict';
 
 const { stripLLMSources, injectSourceLine } = require('../utils/source-ascriber');
+const { test, assert, finish } = require('./helpers/sync-test-harness').createSyncTestHarness();
 
 // ── extractSources is a browser-side pure function with no Node deps.
 // Extracted verbatim from public/js/playground.js — keep in sync.
@@ -42,28 +43,6 @@ function extractSources(content) {
         };
     }
     return { body: content, sources: null, format: null };
-}
-
-// ── harness ────────────────────────────────────────────────────────────────
-let passed = 0;
-let failed = 0;
-const failures = [];
-
-function test(label, fn) {
-    try {
-        fn();
-        console.log(`  ✅  ${label}`);
-        passed++;
-    } catch (e) {
-        console.log(`  ❌  ${label}`);
-        console.log(`      ${e.message}`);
-        failed++;
-        failures.push({ label, error: e.message });
-    }
-}
-
-function assert(condition, msg) {
-    if (!condition) throw new Error(msg || 'assertion failed');
 }
 
 // ── stripLLMSources ────────────────────────────────────────────────────────
@@ -222,12 +201,4 @@ test('no sources returns null', () => {
     assert(r.body === input, 'body should be unchanged');
 });
 
-// ── summary ────────────────────────────────────────────────────────────────
-console.log(`\n${'='.repeat(56)}`);
-console.log(`📊 Source Ascriber Results: ${passed} passed, ${failed} failed`);
-if (failures.length > 0) {
-    console.log('\nFailed:');
-    failures.forEach(f => console.log(`  ❌ ${f.label}: ${f.error}`));
-}
-console.log('='.repeat(56));
-process.exit(failed > 0 ? 1 : 0);
+finish();

@@ -78,6 +78,13 @@ proof version, or any stored historical reference. Legacy rows keep their origin
 derivation. Message/breath anchors, proof capsules and destination plans are
 checkpointed; retrying does not rebind them to a new timestamp or configuration.
 
+New inpipe acceptances also record the receiving process boot ID/sequence and its
+observed shared breath count, observation time and freshness. PostgreSQL supplies
+the durable acceptance timestamp. Each destination receipt records the outpipe
+attempt and confirmed breath snapshots plus the count delta from intake. These
+stamps are forensic metadata only: queue IDs still define order, provider IDs
+define deduplication, and completed-row compaction retains the stamps and receipts.
+
 Webhook/agent ordering is scoped to the authenticated tenant/book (claimed sender
 fields cannot create a separate order lane). Outbox admissions are scoped by
 tenant/book/sender; their deduplication identity also includes tenant/book.
@@ -98,7 +105,11 @@ the existing queue. Different books prepare/deliver concurrently; deferred media
 recovery can overlap its own book's successors. Delivery gates are book-local across senders: different
 resolved books are independent even for the same sender. A valid explicit book
 switch can supersede a failed routing barrier without replaying that original.
-Unresolved ordinary routing is retained rather than guessed.
+Only pending/processing routing decisions serialize ordinary follow-ups. A terminal
+failed route remains held for review but does not freeze later packets; a follow-up
+without a join code uses the last confirmed book route rather than the failed switch.
+Legacy queue heads follow the same terminal-failure rule, so historical failed
+route rows cannot strand pending successors; the failed row itself is not replayed.
 
 The book-scoped reference is `(book, accepted ingress ID)`. Its numeric component
 is monotonic and immutable, **not a dense per-book count**: other books/notices
@@ -127,10 +138,13 @@ webhook from a timestamp alone. Archive `sent_at` retains the provider time;
 
 Every claim has an expiring fencing token. Renewals run while work is active;
 publication checkpoints and completion require the same unexpired token.
-Every foreground phase has a **20-second total deadline**. Transports also have
-bounded timeouts and receive its cancellation signal. Late work loses publication
-authority. A media work slot stays held until real work settles, even when the
-foreground deadline already released the queue lease.
+Media preparation has a **30-second** budget, binary uploads **60 seconds**, and
+text publications **10 seconds**. A five-minute hard ceiling bounds a
+multi-destination pass; these stage limits do not reset the 30-minute
+acceptance-based recovery deadline. Transports receive cancellation signals; after
+abort, the coordinator waits up to five seconds for the client call to settle before
+releasing the packet. If it does not settle, no settlement proof is recorded and an
+absence check cannot authorize a resend.
 Remote attachment downloads have a 25 MiB maximum and bounded network retries;
 Discord uploads are bounded too. Buffers are not serialized into the queue.
 
@@ -140,10 +154,22 @@ stable archive ID and routing snapshot; archive retries do not repost.
 Discord Bot sends also carry an enforced nonce, but the nonce's short dedupe
 window is **not** relied upon for long-term exactly-once delivery.
 
-An expired preparation lease can be reclaimed. An expired `started` send,
-ambiguous network/5xx result, or missing receipt write is **unconfirmed**, never
-blindly replayed. Other untouched destinations can still get their first attempt.
-An explicit rejection establishes non-delivery. Discord chunks have independent
+The Nyanbook ledger thread is canonical. Its exact receipt must be confirmed before
+subscriber webhook/channel fan-out begins; subscribers mirror the ledger entry and
+its CDN media rather than independently reconstructing an ingress packet. A ledger
+failure holds only that packet's fan-out. After ledger confirmation, configured
+subscriber destinations and chunks progress independently.
+
+An expired `started` send or ambiguous network/5xx result is **unconfirmed**, never
+blindly replayed. New thread publications persist their attempt time, deadline,
+transport-settled time, publisher, frozen destination, entry marker, and immutable
+reference. Thoth will not inspect history until the transport call is recorded as
+settled and its timeout plus a 15-second grace window has passed. It restores a
+receipt only for one exact publisher/entry/reference/attachment match. Absence is
+actionable only when the scan covers the attempt window; empty, forbidden,
+incomplete, or ambiguous reads remain held. Destinations without a read-only
+verifier remain explicitly held rather than replayed. Legacy sends without these
+references are not automatically replayed. Discord chunks have independent
 receipts; 429 cooldowns persist across replicas and do not replay accepted chunks.
 
 After one failed/timed-out attempt, the shared disposition helper persists a
@@ -160,14 +186,13 @@ and unrecoverable media; they use independent accepted packets/receipts and one
 bounded foreground attempt. Failed notice admission is repaired from durable
 gap state. Neither a notice failure nor uncertainty becomes an indefinite blocker.
 
-Ledger, subscribers and archive failures are isolated. Confirmed receipts prevent
-reposts. Archive retries may backfill a missing confirmed media URL, never body,
-proof or posted Discord history. Logs include sanitized stage, HTTP/provider code,
-retry/recovery timing and disposition. Minute summaries include pending, active,
-held, gap, blocked, overdue and oldest-wait metrics. The authenticated book-read
-API exposes book-scoped delivery status, never private object keys or credentials.
-Legacy payloads keep their conservative replay policy; existing held originals
-are not automatically replayed.
+Confirmed receipts prevent reposts. Nyanbook ledger confirmation, each subscriber
+confirmation, and all-destinations completion are separately timestamped. Logs
+include sanitized stage, HTTP/provider code, retry/recovery timing and disposition.
+Minute summaries include pending, active, held, gap, blocked, unresolved and
+oldest-wait metrics. The authenticated book-read API exposes book-scoped delivery
+status, never private object keys or credentials. Legacy payloads keep their
+conservative replay policy; existing held originals are not automatically replayed.
 
 ### Temporary media retention
 
@@ -179,7 +204,7 @@ are not automatically replayed.
 - A failed/stalled book upload opens its durable gap first, rotates the fencing
   token, and gets one bounded recovery attempt to retain the already-retrieved
   bytes in limbo. Ready successors need not wait for that retention attempt.
-  Foreground and recovery attempts are each capped at 20 seconds. Limbo receipts
+  Stage budgets bound each foreground and recovery operation. Limbo receipts
   and original book receipts are separate; an ambiguous limbo upload is never
   blindly repeated or confused with an uncertain customer delivery.
 - Restart recovery stores channel/message/attachment IDs, hash and type, not an
@@ -229,6 +254,76 @@ other Discord transports; legacy callers retain their existing retry behavior.
 
 Unconfirmed originals require reconciliation rather than blind replay.
 The administrator recovery UI remains a separate follow-up.
+
+### Safe operator command
+
+Use `npm run ops:queue -- --help` instead of ad-hoc SQL. This command uses the
+app's database resolver; the configured database is **shared and live even from
+development**. It does not start a worker, migrate tables, publish messages, or
+delete attachments. List/inspect output excludes bodies, raw sender identities,
+tokens, signed attachment URLs, and private Discord thread IDs.
+
+```sh
+npm run ops:queue -- list --state held --tenant tenant_123 --older-than 30m --limit 50
+npm run ops:queue -- list --book tenant_123:book-reference --sender exact-sender
+npm run ops:queue -- inspect 123
+npm run ops:queue -- requeue 123 --actor operator --reason "Source repaired; non-delivery established"
+npm run ops:queue -- skip 123 --actor operator --reason "Unrecoverable media; skip approved"
+```
+
+Examples are **dry runs**: add `--apply` only after inspecting the preview.
+`--actor` and `--reason` are required for all changes, including previews; put
+only non-secret operational notes in them. The audit records action, actor,
+time, reason, prior status and cleared uncertain-attempt evidence in the existing
+packet. The actor is an operator-supplied label, not a verified login identity;
+access is controlled by possession of the database credentials. No queue row or
+acceptance index is deleted.
+
+Mutations lock the existing coordinator's claim gate and the target row. They
+refuse processing rows (even expired ones until normal worker recovery) and live
+cleanup leases. Completed/compacted packets are immutable. A skip records a
+terminal `failed` / `skipped` gap, **not** a successful media delivery; its
+independent notice identifies the operator skip. It does not block successors.
+
+Requeue preserves frozen routes, acceptance time, Ref, successful stage receipts,
+retry counts and original recovery deadline. It grants **one foreground attempt**
+through the normal worker even beyond the automatic retry/deadline ceiling.
+The claim consumes this permission; failure or an expired lease returns the
+packet to operator review, not an unlimited new retry cycle. Claim order,
+book-local concurrency, provider cooldowns and fencing still apply. Applying
+requeue authorizes the running production worker to deliver immediately.
+Unknown customer sends and all legacy replays require the additional
+`--confirm-replay-risk` flag, which can produce duplicates. Prefer reconciling
+actual provider receipts rather than accepting that risk.
+
+For uncertain **temporary limbo staging** (never canonical book media), either
+`unconfirmed` or still `reserved` with an uncertain `started` upload receipt:
+
+```sh
+npm run ops:queue -- staging-confirm 123 --message-id DISCORD_MESSAGE_ID --attachment-id DISCORD_ATTACHMENT_ID --actor operator --reason "Identified retained limbo upload"
+npm run ops:queue -- staging-release 123 --confirm-media-loss --actor operator --reason "Unknown upload abandoned; loss accepted"
+```
+
+Again, add `--apply` to commit. Confirmation initializes only the existing Thoth
+reader, uses the configured secret limbo thread and existing tenant marker /
+size / SHA-256 checks to read back the actual bytes, then records the known
+receipt. It does not repost or extend retention. Verification runs outside
+database locks; changed packet evidence aborts the commit. Confirmation makes
+normal expiry cleanup possible; it does not itself requeue the packet.
+The real failure path keeps an uncertain upload `reserved` until cleanup; it
+can be confirmed during its original retention window without waiting for that
+sweep. Expired references cannot be confirmed or have their retention extended;
+inspect/release remains available after expiry.
+
+Release returns logical quota only. It preserves references/evidence, marks the
+temporary reference `released`, and **does not delete an unidentified Discord
+message** or claim the original bytes are recoverable. An unknown remote upload
+may remain orphaned. Uncertain temporary uploads must be confirmed/released
+separately before requeue; the customer replay override cannot repeat them.
+Commands affect one packet only; there is no bulk replay option.
+
+Verify changes with `node scripts/test-inpipe-isolated.js --suite=operations`
+or the full isolated inpipe suite. Never run SQL fixtures on the shared database.
 
 Pending-book media is held rather than consumed as an activation-only message.
 Uncertain activation side effects also require reconciliation. Retries consult

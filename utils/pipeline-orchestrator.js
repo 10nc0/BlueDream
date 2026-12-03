@@ -77,6 +77,7 @@ const { cleanMarkdownJson } = require('./parse-helpers');
 const seedOutput = require('./seed-metric-output');
 const { buildGatherPromptBlock } = require('../prompts/seed-metric');
 const { toToolDef, callWithTools, runToolCall } = require('./llm-tool-runner');
+const { stripConfidenceMetadataLines } = require('./confidence-metadata');
 
 function extractVisionSearchTerms(visionDescription) {
   if (!visionDescription || visionDescription.length < 20) return null;
@@ -703,7 +704,7 @@ class PipelineOrchestrator {
       globalCheckpointStore.clear(checkpointQuery, tenantId);
 
       const readingAudit = require('../lib/public-reader').publicReadingAudit(normalizedInput.publicReader, state.mode);
-      const badge = readingAudit?.badge || this.deriveBadge(state.auditResult);
+      const badge = this.deriveBadge(state.auditResult, { requireS3Approval: !!readingAudit });
       const source = this.deriveSource(state);
       
       return {
@@ -3071,15 +3072,19 @@ Output ONLY the corrected table and summary lines:`;
     return 'llm';
   }
 
-  deriveBadge(auditResult) {
+  deriveBadge(auditResult, { requireS3Approval = false } = {}) {
     if (!auditResult || !auditResult.verdict) return 'unverified';
     
     const verdict = auditResult.verdict.toUpperCase();
     
-    // API_FAILURE → unavailable (Groq API failed, fallback message shown)
+    // Keep explicit provider failures distinct from ordinary unverified answers.
     if (verdict === 'API_FAILURE') {
       return 'unavailable';
     }
+
+    // Public-reader answers require a completed, contract-valid S3 audit.
+    if (requireS3Approval && auditResult.providerContractValid !== true) return 'unverified';
+    if (auditResult.providerContractValid === false) return 'unverified';
     
     // APPROVED, ACCEPTED → verified (second pass ran and passed)
     if (verdict === 'APPROVED' || verdict === 'ACCEPTED') {
@@ -3090,6 +3095,7 @@ Output ONLY the corrected table and summary lines:`;
     //   intentional (pre-verified data: confidence > 0) → verified
     //   failure (timed out / error: confidence === null) → bypass (grey, ungrounded)
     if (verdict === 'BYPASS') {
+      if (requireS3Approval) return 'bypass';
       return (auditResult.confidence !== null && auditResult.confidence !== undefined)
         ? 'verified'
         : 'bypass';
@@ -3127,7 +3133,8 @@ function applyPersonalityFormat(answer, mode = 'general', signatureTs = null) {
   // Use provided timestamp or generate one (for backwards compatibility)
   const ts = signatureTs || formatSignatureTimestamp(new Date());
   
-  let cleaned = answer;
+  // Confidence belongs only in the single audit badge, never in answer text.
+  let cleaned = stripConfidenceMetadataLines(answer);
   
   // Registry-driven: skip intro/outro stripping for modes that need it
   if (config.skipIntroOutro) {

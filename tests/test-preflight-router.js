@@ -24,27 +24,7 @@
 const { detectSeedMetricIntent } = require('../prompts/seed-metric');
 const { detectForexPair, isForexQuery }  = require('../utils/forex-fetcher');
 const { shouldSearchDDG } = require('../utils/preflight-router');
-
-let passed = 0;
-let failed = 0;
-const failures = [];
-
-function test(label, fn) {
-    try {
-        fn();
-        console.log(`  ✅  ${label}`);
-        passed++;
-    } catch (e) {
-        console.log(`  ❌  ${label}`);
-        console.log(`      ${e.message}`);
-        failed++;
-        failures.push({ label, error: e.message });
-    }
-}
-
-function assert(condition, msg) {
-    if (!condition) throw new Error(msg || 'assertion failed');
-}
+const { test, assert, finish } = require('./helpers/sync-test-harness').createSyncTestHarness();
 
 // ----------------------------------------------------------------
 // Routing helpers
@@ -340,15 +320,4 @@ test('"EURUSD price" → forex (no psi-ema keyword — plain forex query)', () =
     assert(result === 'forex', `expected forex, got ${result}`);
 });
 
-// ----------------------------------------------------------------
-// Summary
-// ----------------------------------------------------------------
-console.log(`\n${'='.repeat(50)}`);
-console.log(`📊 Results: ${passed} passed, ${failed} failed`);
-if (failures.length > 0) {
-    console.log('\nFailed tests:');
-    failures.forEach(f => console.log(`  ❌ ${f.label}: ${f.error}`));
-}
-console.log('='.repeat(50));
-
-process.exit(failed > 0 ? 1 : 0);
+finish();

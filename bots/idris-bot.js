@@ -8,6 +8,7 @@ const axios = require('axios');
 const { AUDIT } = require('../config/constants');
 const { splitMessageIntoChunks } = require('../lib/discord-webhooks');
 const logger = require('../lib/logger');
+const { initializeDiscordClient, shutdownDiscordClient } = require('../lib/discord-client-lifecycle');
 
 class IdrisBot {
     constructor() {
@@ -16,61 +17,24 @@ class IdrisBot {
         this.webhookUrl = null;
     }
 
-    async initialize() {
-        if (this.client) {
-            logger.info('⚡ Idris bot already initialized');
-            return;
-        }
-
-        const idrisToken = process.env.IDRIS_AI_LOG_TOKEN;
+    initialize() {
         // Legacy: PROMETHEUS_WEBHOOK_URL still in use - migrate to NYAN_AUDIT_WEBHOOK_URL
         this.webhookUrl = process.env.NYAN_AUDIT_WEBHOOK_URL || process.env.PROMETHEUS_WEBHOOK_URL;
         
-        if (!idrisToken) {
-            logger.warn('⚠️ IDRIS_AI_LOG_TOKEN not set — AI audit logging disabled');
-            return;
-        }
-
         if (!this.webhookUrl) {
             logger.warn('⚠️ NYAN_AUDIT_WEBHOOK_URL not set — AI audit posting disabled');
         }
 
-        try {
-            const { Client, GatewayIntentBits } = require('discord.js');
-            this.client = new Client({
-                intents: [
-                    GatewayIntentBits.Guilds,
-                    GatewayIntentBits.GuildMessages
-                ]
-            });
-
-            this.client.on('error', (error) => {
-                logger.error({ err: error }, 'Idris bot error');
-            });
-
-            await Promise.race([
-                new Promise((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        reject(new Error('Idris login timeout (30s)'));
-                    }, 30000);
-
-                    this.client.once('clientReady', () => {
-                        clearTimeout(timeout);
-                        this.ready = true;
-                        logger.info({ tag: this.client.user.tag }, '📝 Idris (ι) logged in');
-                        resolve();
-                    });
-                }),
-                this.client.login(idrisToken)
-            ]);
-
-            logger.info('📝 Idris bot ready for AI audit logging');
-        } catch (error) {
-            logger.error({ err: error }, '❌ Failed to initialize Idris bot');
-            this.client = null;
-            this.ready = false;
-            throw error;
-        }
+        return initializeDiscordClient(this, {
+            token: process.env.IDRIS_AI_LOG_TOKEN, name: 'Idris', label: '📝 Idris (ι)', logger,
+            missingMessage: '⚠️ IDRIS_AI_LOG_TOKEN not set — AI audit logging disabled',
+            createClient: () => {
+                const { Client, GatewayIntentBits } = require('discord.js');
+                return new Client({
+                    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages]
+                });
+            }
+        });
     }
 
     async getChannelFromWebhookUrl(webhookUrl) {
@@ -349,12 +313,7 @@ class IdrisBot {
     }
 
     async shutdown() {
-        if (this.client) {
-            logger.info('🛑 Shutting down Idris...');
-            await this.client.destroy();
-            this.client = null;
-            this.ready = false;
-        }
+        await shutdownDiscordClient(this, logger, 'Idris');
     }
 }
 

@@ -23,7 +23,7 @@ async function run() {
     const post = axios.post;
     try {
         const bookA = await f.book(1), bookB = await f.book(2);
-        let failThird = true, unavailableSource = false, downloads = 0, failNotice = false, lateLabel = '';
+        let failThird = true, unavailableSource = false, downloads = 0, lateLabel = '';
         const delivered = [];
         const channel = { async downloadMedia() {
             downloads++;
@@ -32,7 +32,6 @@ async function run() {
         } };
         axios.post = async (url, payload) => {
             const body = bodyOf(payload), text = body.embeds?.[0]?.description || body.content || '';
-            if (failNotice && text.startsWith('Entry #3:')) throw Error('Unknown gap notice result');
             if (text === '3' && failThird) { failThird = false; throw rejected(400); }
             delivered.push(text);
             if (text==='3') lateLabel=body.embeds[0].fields.find(field=>field.name==='Entry').value;
@@ -54,17 +53,13 @@ async function run() {
         assert.equal(counts.blocked_successors,0);
         assert.equal(counts.gaps,1);
         assert.ok(Number(counts.oldest_seconds)>=0);
-        assert.equal((await f.db.query(`SELECT media_url FROM ${f.tenant}.anatta_messages WHERE body='3'`)).rows[0].media_url,null,
-            'archive progresses even when the ledger destination fails');
+        assert.equal((await f.db.query(`SELECT COUNT(*)::int AS n FROM ${f.tenant}.anatta_messages WHERE body='3'`)).rows[0].n,0,
+            'the canonical ledger must confirm before archive and subscriber fan-out');
         await f.pool.query("UPDATE core.message_queue SET next_attempt_at=NOW()+INTERVAL '1 minute' WHERE id=3");
-        failNotice = true;
-        await f.packet.recordGapNotice(f.queue, third);
-        await f.drain(channel);
-        assert.equal((await f.pool.query("SELECT COUNT(*)::int AS n FROM core.message_queue WHERE payload->'rawPayload'->>'isGapNotice'='true' AND status='failed'")).rows[0].n, 1);
-        await f.packet.repairGapNotices(f.queue);
-        assert.equal((await f.pool.query("SELECT COUNT(*)::int AS n FROM core.message_queue WHERE payload->'rawPayload'->>'isGapNotice'='true'")).rows[0].n, 1);
-        assert.deepEqual(delivered.filter(v=>v!=='other-book'), ['1','2','4','5','6','7']);
-        failNotice = false;
+        // Still inside its recovery window: no notice anywhere (ledger or mirrors).
+        assert.equal(await f.packet.summarizeUnresolvedEntries(f.queue), 0);
+        assert.equal((await f.pool.query("SELECT COUNT(*)::int AS n FROM core.message_queue WHERE payload->>'channel'='outbox'")).rows[0].n, 0,
+            'temporary delays are silent');
         // The durable staged bytes survive a worker/client restart AND expiry
         // of the source. No source refetch or pointer-only success is allowed.
         unavailableSource = true;
@@ -82,12 +77,9 @@ async function run() {
             'https://cdn.discordapp.com/fixture/recovered.mp4');
         const fields = third.delivery_state.deliveries[Object.keys(third.delivery_state.deliveries)[0]];
         assert.equal(fields.state, 'done');
-        await f.packet.repairGapNotices(f.queue);
-        await f.packet.repairGapNotices(f.queue);
-        const recoveryNotices=await f.pool.query(`SELECT payload FROM core.message_queue
-            WHERE payload->'rawPayload'->>'sourceQueueId'='3' AND status='pending'`);
-        assert.equal(recoveryNotices.rows.length,1,'completion must admit one independent recovery notice');
-        assert.match(recoveryNotices.rows[0].payload.rawPayload.capsule.text,/recovered.*late delivery/i);
+        assert.equal(await f.packet.summarizeUnresolvedEntries(f.queue), 0);
+        assert.equal((await f.pool.query("SELECT COUNT(*)::int AS n FROM core.message_queue WHERE payload->>'channel'='outbox'")).rows[0].n, 0,
+            'a recovered late entry carries its own label; no recovery notice is sent');
         await f.drain(channel);
         console.log('PASS: 1,2,4,5,6,7 and other book progress; #3 recovers real media late after source expiry/restart.');
 
@@ -111,7 +103,7 @@ async function run() {
         assert.equal(f.objects.has(key), true, 'cleanup must not delete active media');
         await f.pool.query("UPDATE core.message_queue SET status='done',lease_until=NULL WHERE id=3");
         await f.staging.cleanup({ authority: true });
-        assert.equal(f.objects.has(key), false);
+        assert.equal(f.objects.has(key), false, 'confirmed temporary media is cleaned up');
         const originalRef=third.delivery_state.messageRef;
         await f.pool.query(`UPDATE core.message_queue SET updated_at=NOW()-INTERVAL '8 days',
             delivery_state=delivery_state || '{"discordChunks":{"fixture":[{"content":"old chunk"}]}}'::jsonb WHERE id=3`);
@@ -124,6 +116,29 @@ async function run() {
         assert.equal(compact.delivery_state.discordChunks,undefined);
         console.log('PASS: tenant denial, corrupt bytes, retention expiry, no delete at escalation, active-use-safe cleanup.');
 
+        // Reconciliation runs as a gapped task in the shared queue: same-book
+        // successors remain claimable while the canonical entry is unresolved.
+        await f.clear();
+        const ambiguous = await f.queue.enqueue(f.item(bookA, 'mirror-user', 'canonical pending'));
+        const successor = await f.queue.enqueue(f.item(bookA, 'mirror-user-2', 'next canonical entry'));
+        let heldRow = await f.queue.claim();
+        const threadId = '100000000000000001';
+        await f.queue.checkpoint(heldRow, {
+            flow: 2, phase: 'deliver',
+            entry: { index: heldRow.id, book: `${f.tenant}:${bookA}`, tenant: f.tenant, fractalId: bookA },
+            deliveries: { [`thread:${threadId}`]: { state: 'started', attempt: {
+                startedAt: new Date(Date.now() - 90_000).toISOString(), timeoutMs: 60_000, graceMs: 15_000,
+                reconcile: { kind: 'thread', threadId, expectedPublisherId: '100000000000000099',
+                    marker: `Entry #${heldRow.id}`, reference: `acceptance-${heldRow.id}` }
+            } } }
+        });
+        assert.equal(await f.queue.defer(heldRow, Object.assign(Error('lost canonical receipt'), {
+            code: 'ECONNRESET', deliveryStage: `thread:${threadId}`
+        })), 'pending');
+        const available = [await f.queue.claim(), await f.queue.claim()].filter(Boolean).map(row => row.id);
+        assert.ok(available.includes(successor.id), 'same-book successor remains claimable while earlier row awaits Thoth');
+        assert.ok(available.includes(ambiguous.id), 'due reconciliation stays in the shared claim path');
+        console.log('PASS: ledger reconciliation shares the queue without blocking a same-book successor.');
         await f.clear();
         const lineBook=await f.book(3);
         for(let i=1;i<=7;i++) {
@@ -136,6 +151,45 @@ async function run() {
         await f.drain(channel);
         assert.deepEqual(delivered,['line-1','line-2','line-3','line-4','line-5','line-6','line-7']);
         console.log('PASS: LINE reuses accepted book affinity for a code followed by six ordinary messages/media.');
+
+        await f.clear();
+        await f.queue.enqueue(f.item(bookA,'route-user','established route'));
+        await f.drain(channel);
+        const failedRoute=await f.queue.enqueue(f.item('missing-book','route-user','failed switch'));
+        await f.pool.query(`UPDATE core.message_queue SET status='failed',
+            delivery_state='{"flow":2,"phase":"route","routeBarrier":true,"gap":true}'::jsonb
+            WHERE id=$1`,[failedRoute.id]);
+        const continuation=f.item(bookA,'route-user','continue established book');
+        continuation.msg.joinCode=null;
+        const continuationAccepted=await f.queue.enqueue(continuation);
+        const routed=await f.queue.claim();
+        assert.equal(routed?.id,continuationAccepted.id,
+            'a terminal failed route must not freeze later accepted packets');
+        await f.packet.processQueuePhase(f.queue,routed,channel,f.deps);
+        const routedRow=(await f.pool.query('SELECT status,delivery_state FROM core.message_queue WHERE id=$1',
+            [continuationAccepted.id])).rows[0];
+        assert.equal(routedRow.status,'pending');
+        assert.equal(routedRow.delivery_state.phase,'deliver');
+        assert.equal(routedRow.delivery_state.routing.bookRecord.fractal_id,bookA,
+            'ordinary follow-ups retain the last confirmed book instead of inheriting the failed switch');
+        assert.equal((await f.queue.diagnostics()).blocked_successors,0);
+        console.log('PASS: terminal failed route leaves its index held but does not block an ordinary follow-up.');
+
+        await f.clear();
+        const legacyFailed=await f.queue.enqueue(f.item(bookA,'legacy-route-user','old failed route'));
+        await f.pool.query(`UPDATE core.message_queue SET status='failed',
+            payload=payload #- '{acceptance,flow}',
+            delivery_state='{"phase":"route","routeBarrier":true}'::jsonb WHERE id=$1`,
+            [legacyFailed.id]);
+        const legacyContinuation=await f.queue.enqueue(f.item(bookA,'legacy-route-user','old successor'));
+        await f.pool.query(`UPDATE core.message_queue SET
+            payload=payload #- '{acceptance,flow}',delivery_state='{}'::jsonb WHERE id=$1`,
+            [legacyContinuation.id]);
+        const legacyClaim=await f.queue.claim();
+        assert.equal(legacyClaim?.id,legacyContinuation.id,
+            'a failed legacy head must not freeze the pending legacy sender queue');
+        assert.equal((await f.queue.diagnostics()).blocked_successors,0);
+        console.log('PASS: failed legacy route heads no longer strand pending legacy packets.');
 
         await f.clear();
         // One bad destination must not suppress another destination or archive.
@@ -179,7 +233,8 @@ async function run() {
         await assert.rejects(f.queue.run(row, () => deliveryContext.getStore().deliver('rate',
             () => axios.post('fixture'), { destination: 'discord:fixture' })));
         assert.ok(row.delivery_state.cooldowns['discord:fixture']);
-        assert.equal(row.delivery_state.deliveries.rate, undefined);
+        assert.equal(row.delivery_state.deliveries.rate.state, 'rejected',
+            'an explicit rejection is recorded as known non-delivery, not an uncertain send');
         await f.queue.retry(row, Object.assign(rejected(429), { retryAfterMs: 60000 }));
         const retained = (await f.pool.query("SELECT * FROM core.message_queue WHERE id=$1", [row.id])).rows[0];
         assert.equal(retained.status, 'pending');
@@ -243,7 +298,7 @@ async function run() {
         const enteredThird=new Promise(resolve=>{enterThird=resolve;});
         const order=[];
         f.queue.timers={
-            setTimeout(fn,ms) { assert.equal(ms,ATTEMPT_MS);scheduled.set(++timerId,{fn,owner:timerOwner});return timerId; },
+            setTimeout(fn,ms) { scheduled.set(++timerId,{fn,owner:timerOwner,ms});return timerId; },
             clearTimeout(id) { scheduled.delete(id); }
         };
         f.queue.run=(claimed,work)=>{timerOwner=claimed.id;return realRun(claimed,work);};
@@ -259,10 +314,10 @@ async function run() {
         try {
             const draining=f.drain(channel);
             await Promise.race([enteredThird,draining.then(()=>{throw Error('Third send never entered');})]);
-            const thirdTimer=[...scheduled.values()].filter(t=>t.owner===3);
+            const thirdTimer=[...scheduled.values()].filter(t=>t.owner===3 && t.ms===ATTEMPT_MS);
             assert.equal(thirdTimer.length,1);
-            // Advance ONLY the coordinator's clock: PostgreSQL and its sockets
-            // retain real clocks. No 20-second sleep or shorter production cap.
+            // Advance ONLY the coordinator's hard cap: PostgreSQL and sockets
+            // retain real clocks; stage timers remain independent.
             thirdTimer[0].fn();
             await draining;
             await new Promise(resolve=>setImmediate(resolve));
@@ -276,7 +331,7 @@ async function run() {
         assert.equal(timed.delivery_state.disposition,'unconfirmed');
         assert.equal(timed.delivery_state.entry.index,3);
         assert.equal(timed.delivery_state.staged.state,'ready','overflow bytes survive the timed-out book upload');
-        console.log('PASS: controlled 20-second video-send deadline releases #4–#7; uncertain #3 is not replayed.');
+        console.log('PASS: controlled packet deadline releases #4–#7; uncertain #3 is not replayed.');
     } finally { axios.post = post; await f.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

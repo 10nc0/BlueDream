@@ -61,7 +61,7 @@ test('generic HTTP receipts and frozen destinations survive a restart without re
     try {
         const book = { outpipes_user: [{ type: 'webhook', url: 'https://example.com/first' }] };
         await queue.run(row, () => routeUserOutput({ text: 'hello' }, {}, book));
-        assert.equal(row.delivery_state.deliveries['outpipe:0'].receipt.status, 202);
+        assert.equal(row.delivery_state.deliveries['outpipe:0:send'].receipt.status, 202);
         assert.equal(row.delivery_state.outpipePlan.capsule.id, 'accepted-event');
         await queue.run(structuredClone(row), () => routeUserOutput({ text: 'changed' }, {},
             { outpipes_user: [{ type: 'webhook', url: 'https://example.com/reconfigured' }] }));
@@ -69,10 +69,14 @@ test('generic HTTP receipts and frozen destinations survive a restart without re
     } finally { axios.post = original; }
 });
 
-test('email attaches supplied bytes without a ledger URL and does not resend after archive retry', async () => {
+for (const [filename, expectedFilename] of [
+    ['../private/clip.mp4', 'clip.mp4'],
+    [undefined, 'attachment.mp4']
+]) {
+test(`email attaches bytes without a ledger URL (${expectedFilename}) and recovery never resends it`, async () => {
     const queue = new DeliveryCoordinator({});
     queue.checkpoint = async (row, state) => { row.delivery_state = structuredClone(state); };
-    const row = { id: 12, delivery_state: {} };
+    const row = { id: 12, delivery_state: { flow: 2 } };
     const media = Buffer.from('exact-media-bytes');
     const originalLoad = Module._load;
     const originalKey = process.env.RESEND_API_KEY;
@@ -99,24 +103,30 @@ test('email attaches supplied bytes without a ledger URL and does not resend aft
         isMedia: true,
         mediaBuffer: media,
         mediaContentType: 'video/mp4',
-        mediaFilename: '../private/clip.mp4'
+        mediaFilename: filename
     };
     const book = { outpipes_user: [{ type: 'email', to: 'fixture@example.test' }] };
     try {
         await assert.rejects(queue.run(row, async () => {
+            const context = deliveryContext.getStore();
+            await context.isolate('ledger', () => context.deliver('ledger', async () => {
+                throw Object.assign(Error('fixture ledger rejection'), { response: { status: 400 } });
+            }));
             await routeUserOutput(capsule, options, book);
-            throw Error('fixture ledger/archive write failed');
-        }), /fixture ledger\/archive write failed/);
+        }), /fixture ledger rejection/);
         assert.equal(sends, 1);
         assert.equal(sentParams.attachments.length, 1);
-        assert.equal(sentParams.attachments[0].filename, 'clip.mp4');
+        assert.equal(sentParams.attachments[0].filename, expectedFilename);
         assert.equal(sentParams.attachments[0].contentType, 'video/mp4');
         assert.deepEqual(sentParams.attachments[0].content, media);
         assert.match(sentParams.html, /Media attached/);
         assert.doesNotMatch(sentParams.html, /view in Discord ledger/);
-        assert.equal(row.delivery_state.deliveries['outpipe:0'].state, 'done');
+        assert.equal(row.delivery_state.deliveries['outpipe:0:send'].state, 'done');
 
-        await queue.run(row, () => routeUserOutput(capsule, options, book));
+        await queue.run(row, async () => {
+            await deliveryContext.getStore().deliver('ledger', async () => ({ data: { id: 'recovered-ledger' } }));
+            await routeUserOutput(capsule, options, book);
+        });
         assert.equal(sends, 1, 'confirmed email must not repeat when the archive is retried');
     } finally {
         Module._load = originalLoad;
@@ -124,11 +134,12 @@ test('email attaches supplied bytes without a ledger URL and does not resend aft
         else process.env.RESEND_API_KEY = originalKey;
     }
 });
+}
 
 test('email does not report media delivery success when required bytes are missing', async () => {
     const queue = new DeliveryCoordinator({});
     queue.checkpoint = async (row, state) => { row.delivery_state = structuredClone(state); };
-    const row = { id: 13, delivery_state: {} };
+    const row = { id: 13, delivery_state: { flow: 2 } };
     const originalLoad = Module._load;
     let sends = 0;
     Module._load = function (request, parent, isMain) {
@@ -145,8 +156,10 @@ test('email does not report media delivery success when required bytes are missi
             { text: 'missing media', media_url: null },
             { isMedia: true },
             { outpipes_user: [{ type: 'email', to: 'fixture@example.test' }] }
-        )), /media bytes are unavailable/);
+        )), { code: 'INPIPE_MEDIA_FAILED', deliveryStage: 'outpipe:0' });
         assert.equal(sends, 0);
+        assert.equal(row.delivery_state.deliveries?.['outpipe:0'], undefined,
+            'missing bytes must not create an uncertain publication that blocks safe retries');
     } finally {
         Module._load = originalLoad;
     }

@@ -110,6 +110,8 @@ async function run() {
             CREATE TABLE ${schema}.processed_sids(sid TEXT PRIMARY KEY,processed_at TIMESTAMPTZ);`);
         await db.query(rewrite(fs.readFileSync('migrations/core/015_ordered_inpipe.sql', 'utf8')));
         await db.query(rewrite(fs.readFileSync('migrations/core/016_burst_admission_indexes.sql', 'utf8')));
+        await db.query(rewrite(fs.readFileSync('migrations/core/017_tenant_entry_numbers.sql', 'utf8')));
+        await db.query(rewrite(fs.readFileSync('migrations/core/018_book_entry_numbers.sql', 'utf8')));
         // Independent pool identities create independent intake batchers, just
         // like replicas, contending through actual PostgreSQL transactions.
         const replicaPool = { ...pool };

@@ -39,6 +39,38 @@ test('admission only acknowledges after the transaction commits, with same-batch
     assert.equal(results[0].id, results[1].id);
 });
 
+test('admission stores intake breath metadata and uses the database acceptance clock', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    let sql, submitted;
+    const coordinator = {
+        pool: {},
+        async transaction(work) {
+            return work({
+                async query(statement, params) {
+                    if (!params) return { rows: [] };
+                    sql = statement;
+                    submitted = JSON.parse(params[0]);
+                    return { rows: submitted.map(item => ({
+                        n: item.n, id: item.n + 50, accepted: true, duplicate: false
+                    })) };
+                }
+            });
+        }
+    };
+    const item = packet(2);
+    const ingress = {
+        kind: 'inpipe', runtime: 'production', instanceBootId: 'boot-fixture',
+        sequence: 12, breathCount: 456, breathObservedAt: '2026-12-02T00:00:00.000Z'
+    };
+    const accepted = admit(coordinator, item, identity(item), 100, ingress);
+    t.mock.timers.tick(50);
+    await accepted;
+    assert.deepEqual(submitted[0].payload.acceptance.inpipe, ingress);
+    assert.equal(Object.hasOwn(submitted[0].payload.acceptance, 'at'), false,
+        'the authoritative acceptance timestamp is set by PostgreSQL');
+    assert.match(sql, /jsonb_set\(payload,'\{acceptance,at\}',to_jsonb\(clock_timestamp\(\)::text\),true\)/);
+});
+
 test('temporary waiting capacity and deadline are bounded without accepting expired packets', async t => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     let entered, release;

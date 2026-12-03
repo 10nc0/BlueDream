@@ -25,47 +25,6 @@ const { getFastLLMBackend, AI_MODELS } = require('../config/constants');
 
 const _fast = getFastLLMBackend();
 
-// ==================== Language → Geo inference table ====================
-// Only unambiguous languages (single-country mapping).
-// Ambiguous languages (zh, ar, fr, es, pt, en) are intentionally excluded.
-const LANG_TO_GEO = {
-  id: 'Indonesia',
-  th: 'Thailand',
-  ja: 'Japan',
-  ko: 'South Korea',
-  vi: 'Vietnam',
-  ms: 'Malaysia',
-  tr: 'Turkey',
-  uk: 'Ukraine',
-  nl: 'Netherlands',
-  pl: 'Poland',
-  sv: 'Sweden',
-  fi: 'Finland',
-  da: 'Denmark',
-  no: 'Norway',
-  cs: 'Czech Republic',
-  ro: 'Romania',
-  hu: 'Hungary',
-};
-
-/**
- * applyGeoInference — post-processing fallback.
- * If geo is null and the detected language maps unambiguously to a country,
- * infer the geo from language. Mutates result in place and returns it.
- * Only fires when geo === null — never overrides an explicit geo.
- */
-function applyGeoInference(result) {
-  if (result.context.geo !== null) return result;
-  const lang = String(result.context.language || '').toLowerCase();
-  const inferred = LANG_TO_GEO[lang];
-  if (inferred) {
-    result.context.geo = inferred;
-    result.geoInferred = true;
-    logger.debug(`🌐 Geo inferred from language: ${lang} → ${inferred}`);
-  }
-  return result;
-}
-
 // ==================== Create intent patterns (rule-based, zero latency) ====================
 // Patterns across English / Indonesian / Malay / Chinese
 // Priority: verb must appear at the START of the message or after common filler phrases.
@@ -83,7 +42,7 @@ function safeDefault(rawQuery, sessionLens) {
   return {
     intent: 'R',
     subject: rawQuery.substring(0, 200),
-    context: { geo: null, language: 'en', time: 'any' },
+    context: { geo: null, language: null, time: 'any' },
     lens: null,
     wordCount: rawQuery.trim().split(/\s+/).length,
     sessionLens: sessionLens || {}
@@ -122,12 +81,11 @@ async function extractStructuredFields(rawQuery, groqToken) {
   const systemPrompt = `You are a compact query classifier. Given a user query in any language, extract:
 1. subject: the main topic or artifact (what it's about, or what to produce). Be concise (max 12 words). Never null.
 2. geo: country, city, or currency zone if explicitly mentioned or strongly implied. null otherwise.
-3. language: ISO 639-1 code of the query language (en, id, ms, zh, ar, fr, es, etc.).
-4. time: "current" if the query asks for current/latest/now/recent/terkini/sekarang, "historical" if asking about the past/berapa tahun lalu/history, "any" otherwise.
-5. lens: dominant professional domain if strongly detectable (e.g. "construction", "medical", "legal", "finance", "chemistry", "real-estate", "agriculture", "education", "technology"). null if neutral or unclear — null is preferred; only set a lens when the domain is unambiguous.
+3. time: "current" if the query asks for current/latest/now/recent/terkini/sekarang, "historical" if asking about the past/berapa tahun lalu/history, "any" otherwise.
+4. lens: dominant professional domain if strongly detectable (e.g. "construction", "medical", "legal", "finance", "chemistry", "real-estate", "agriculture", "education", "technology"). null if neutral or unclear — null is preferred; only set a lens when the domain is unambiguous.
 
 Respond ONLY with a JSON object, no explanation:
-{"subject":"...","geo":null,"language":"en","time":"any","lens":null}`;
+{"subject":"...","geo":null,"time":"any","lens":null}`;
 
   const response = await axios.post(
     _fast.url,
@@ -184,7 +142,7 @@ async function bridgeQuery(rawQuery, sessionLens = {}, groqToken = null) {
       subject: fields.subject || rawQuery.substring(0, 100),
       context: {
         geo: fields.geo || null,
-        language: fields.language || 'en',
+        language: null,
         time: ['current', 'historical', 'any'].includes(fields.time) ? fields.time : 'any'
       },
       lens,
@@ -192,14 +150,11 @@ async function bridgeQuery(rawQuery, sessionLens = {}, groqToken = null) {
       sessionLens: updatedSessionLens
     };
 
-    applyGeoInference(result);
-
     logger.debug({
       bridge: {
         intent: result.intent,
         subject: result.subject,
         geo: result.context.geo,
-        geoInferred: result.geoInferred || false,
         language: result.context.language,
         time: result.context.time,
         lens: result.lens,
@@ -213,7 +168,7 @@ async function bridgeQuery(rawQuery, sessionLens = {}, groqToken = null) {
   } catch (err) {
     logger.warn({ err: err.message }, '⚠️ S-1.5 Grammar Bridge model call failed — using safe default');
     // `intent` was computed by rule-based detectIntent() before the try block — preserve it.
-    return applyGeoInference({ ...safeDefault(rawQuery, sessionLens), intent });
+    return { ...safeDefault(rawQuery, sessionLens), intent };
   }
 }
 
@@ -221,20 +176,18 @@ async function bridgeQuery(rawQuery, sessionLens = {}, groqToken = null) {
 // every question. Keep the raw subject so unknown places/domains are not lost.
 function bridgeQueryDeterministic(rawQuery, sessionLens = {}) {
   const text = typeof rawQuery === 'string' ? rawQuery.trim() : '';
-  const { detectLanguage } = require('./language-detector');
-  const language = detectLanguage(text).lang;
   const geo = text.match(/\b(Indonesia|Singapore|Malaysia|Japan|Tokyo|China|India|Australia|Germany|France|Brazil|Canada|Mexico|United States|United Kingdom|South Korea|Saudi Arabia|South Africa|Argentina|Turkey|Italy|Russia)\b/i)?.[0] || null;
   const lens = /\b(real estate|housing|property)\b/i.test(text) ? 'real-estate'
     : /\b(medical|diagnosis|medicine)\b/i.test(text) ? 'medical'
       : /\b(legal|lawyer|lawsuit)\b/i.test(text) ? 'legal'
         : /\b(forex|finance|investment|stock)\b/i.test(text) ? 'finance' : null;
-  return applyGeoInference({
+  return {
     ...safeDefault(text, sessionLens),
     intent: detectIntent(text),
-    context: { geo, language, time: /\b(current|latest|now|today|recent|sekarang|terkini)\b/i.test(text)
+    context: { geo, language: null, time: /\b(current|latest|now|today|recent|sekarang|terkini)\b/i.test(text)
       ? 'current' : /\b(historical|history|ago|dulu|sejarah)\b/i.test(text) ? 'historical' : 'any' },
     lens, sessionLens: updateSessionLens(sessionLens, lens)
-  });
+  };
 }
 
 module.exports = {

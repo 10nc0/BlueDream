@@ -376,32 +376,58 @@ WHERE fractal_id = '<fractal-id>';
 
 ### Message Queue (`lib/packet-queue.js` → `core.message_queue`)
 
-Durable inbound message queue. Every inbound message (WhatsApp, LINE, Telegram, email, agent write) is atomically enqueued before the webhook ACKs. A single continuous async loop dequeues and dispatches — no polling interval.
+Durable accepted packets use the shared delivery coordinator. WhatsApp/LINE
+webhooks ACK only after acceptance commits. Delivery remains independently paced;
+an ACK does not assert that Discord has already received the attachment.
 
 | Property | Value |
 |---|---|
 | Table | `core.message_queue` |
-| Priority | `media` before `text` per `ORDER BY priority, created_at` |
-| Dequeue | `FOR UPDATE SKIP LOCKED` — crash-safe, no duplicate processing |
-| Retry | Up to 3 attempts; `last_error` stored on row at failure |
+| Order | Accepted queue ID, frozen book affinity; failed media opens explicit gaps |
+| Dequeue | Fenced leases and `FOR UPDATE SKIP LOCKED`; four globally active claims |
+| Retry | Modern packets: up to eight attempts within the original 30-minute recovery window |
 | Gap | 500ms normal / 200ms burst (queue depth > 5) |
-| Consumers | `routes/pipe.js` only — agent write path included |
+| Consumers | Shared coordinator for inpipe, agent/webhook and accepted outbox work |
 
-**Re-queue failed messages:**
-```sql
-UPDATE core.message_queue SET status = 'pending', retry_count = 0, last_error = NULL
-WHERE status = 'failed';
-```
+**Recovery:** Use the dry-run-first `npm run ops:queue -- --help` command and
+the guarded procedure in [Ingestion ordering and recovery](docs/inpipe-ordering.md).
+Never bulk-reset failed/processing rows or clear receipts/counters: an unknown
+send can already exist on Discord. An operator-approved replay may duplicate it.
 
 **Reliability properties:**
-- Graceful shutdown: three checkpoints (pre-dequeue, post-dequeue, post-process) drain the loop cleanly on SIGTERM — no mid-flight message loss.
-- TOCTOU guard: dequeue uses `FOR UPDATE SKIP LOCKED` so concurrent restarts cannot claim the same row.
-- Dead-letter: after 3 failed attempts the row is set to `status = 'failed'` with `last_error` stored. Row survives for 24 h then purged. Re-queue with the SQL above.
+- Graceful shutdown stops new claims and waits for active work; an interrupted send with unknown outcome remains held for reconciliation, not blindly repeated.
+- Claim leases, per-destination receipts and provider-identity deduplication coordinate competing instances. They do not claim exactly-once delivery across a remote send and receipt-write failure.
+- Held originals retain their indices and evidence. Successors can progress independently; expired temporary media does not delete the packet index.
+- Proof before alarm: an uncertain send is read back through Thoth (threadless mirror webhooks are resolved to their channel first). Found → done; proven absent → one resend with the original entry number and reference; unreadable → held for the ledger, or simply "sent" for a mirror.
+- Once the ledger copy is confirmed the entry is delivered; mirrors are tracked per mirror and never hold or relabel the entry. The temporary Limbo copy is then deleted.
+- Delivery-status notices go only to the book's ledger thread, never to mirrors or subscribers, and only for entries still unresolved after the 30-minute window: one grouped summary per book. Temporary delays and recoveries are silent; per-entry notices queued by older builds complete without sending.
+- Visible labels are book-local: "Entry #N" counts each book's own entries (`core.book_entry_counters`, keyed `tenant:book`), assigned at the entry's first delivery claim so numbers follow arrival order. (`core.tenant_entry_counters` from migration 017 is unused.) Internal references are never printed to mirrors; the ledger embed keeps them for forensics. Rows numbered before this change keep their original label.
+- `npm run ops:queue -- legacy-report` is a read-only found/absent/unknown read-back of held rows; it changes nothing.
 
 **Log signals:**
 - `⚙️ Queue processor started` → normal startup
-- `📥 Recovered N in-flight messages back to pending` → crash recovery on boot
-- `Queued message permanently failed (max retries)` → check `last_error` column; re-queue or drop
+- `Inpipe delivery outcome=...` and `Inpipe backlog ...` → shared queue progress or held outcomes; inspect before authorizing recovery
+
+### Startup and Discord readiness
+
+All four bots share one lazy client lifecycle while retaining separate tokens,
+permissions and read/write responsibilities. Login resolution alone is not
+readiness. Timeout/rejection/shutdown destroys the exact attempted client and
+detaches its ready callback; late callbacks cannot dereference a cleared client
+or change a replacement's status. `npm run test:startup` includes all four bots'
+offline lifecycle regressions.
+
+Database startup probes the primary URL and optional PG-variable fallback,
+then retries only transient failures once if its nine-second total handshake
+budget still permits. Retries use jitter and dispose failed pools. Authentication,
+TLS and invalid-DNS failures are not retried. No packet worker starts without a
+verified database. Sanitized categories such as `TIMEOUT`, `POOL_UNAVAILABLE`,
+`CONNECTION_CLOSED`, `AUTH_FAILED` or `TLS_FAILED` replace unhelpful generic
+errors; raw provider messages and credentials are not printed.
+
+Bounded retries mitigate transient failures; they do not fix a sustained database
+outage, bad configuration, or exhausted provider capacity. Verify those from
+provider telemetry rather than assuming a backlog caused them.
 
 ---
 

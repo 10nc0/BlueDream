@@ -4,6 +4,7 @@
 // Security: Cannot read messages, only create/manage threads
 
 const logger = require('../lib/logger');
+const { initializeDiscordClient, shutdownDiscordClient } = require('../lib/discord-client-lifecycle');
 
 class HermesBot {
     constructor() {
@@ -12,54 +13,17 @@ class HermesBot {
         this.retryQueue = new Map();
     }
 
-    async initialize() {
-        if (this.client) {
-            logger.info('⚡ Hermes bot already initialized');
-            return;
-        }
-
-        const hermesToken = process.env.HERMES_TOKEN;
-        if (!hermesToken) {
-            logger.warn('⚠️ HERMES_TOKEN not set — thread creation disabled');
-            return;
-        }
-
-        try {
-            const { Client, GatewayIntentBits } = require('discord.js');
-            this.client = new Client({
-                intents: [
-                    GatewayIntentBits.Guilds,
-                    GatewayIntentBits.GuildMessages
-                ]
-            });
-
-            this.client.on('error', (error) => {
-                logger.error({ err: error }, 'Hermes bot error');
-            });
-
-            await Promise.race([
-                new Promise((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        reject(new Error('Hermes login timeout (30s)'));
-                    }, 30000);
-
-                    this.client.once('clientReady', () => {
-                        clearTimeout(timeout);
-                        this.ready = true;
-                        logger.info({ tag: this.client.user.tag }, '⚡ Hermes (φ) logged in');
-                        resolve();
-                    });
-                }),
-                this.client.login(hermesToken)
-            ]);
-
-            logger.info('⚡ Hermes bot ready for thread creation');
-        } catch (error) {
-            logger.error({ err: error }, '❌ Failed to initialize Hermes bot');
-            this.client = null;
-            this.ready = false;
-            throw error;
-        }
+    initialize() {
+        return initializeDiscordClient(this, {
+            token: process.env.HERMES_TOKEN, name: 'Hermes', label: '⚡ Hermes (φ)', logger,
+            missingMessage: '⚠️ HERMES_TOKEN not set — thread creation disabled',
+            createClient: () => {
+                const { Client, GatewayIntentBits } = require('discord.js');
+                return new Client({
+                    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages]
+                });
+            }
+        });
     }
 
     async getChannelFromWebhookUrl(webhookUrl, channelId = null) {
@@ -237,18 +201,11 @@ class HermesBot {
     }
 
     async shutdown() {
-        if (this.client) {
-            logger.info('🛑 Shutting down Hermes...');
-            
-            for (const [key, retry] of this.retryQueue.entries()) {
-                clearTimeout(retry.timeoutId);
-            }
-            this.retryQueue.clear();
-            
-            await this.client.destroy();
-            this.client = null;
-            this.ready = false;
+        for (const retry of this.retryQueue.values()) {
+            clearTimeout(retry.timeoutId);
         }
+        this.retryQueue.clear();
+        await shutdownDiscordClient(this, logger, 'Hermes');
     }
 }
 

@@ -8,15 +8,7 @@
 
 const { resolveOutput } = require('../lib/output-resolver');
 
-let passed = 0, failed = 0;
-function test(label, fn) {
-    try { fn(); console.log(`  \u2705  ${label}`); passed++; }
-    catch (e) { console.log(`  \u274C  ${label}\n      ${e.message}`); failed++; }
-}
-function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
-function assertEqual(a, b, msg) {
-    if (a !== b) throw new Error(msg || `expected ${JSON.stringify(a)} === ${JSON.stringify(b)}`);
-}
+const { test, assert, assertEqual, finish } = require('./helpers/sync-test-harness').createSyncTestHarness();
 
 console.log('\n\uD83E\uDDF5  Output resolver — canonical nested shape');
 test('nested output_01 returns full envelope', () => {
@@ -132,5 +124,4 @@ test('packet-queue → discord-webhooks envelope flow sets thread_id on URL', ()
     assertEqual(url.searchParams.get('thread_id'), 'TXYZ', 'thread_id MUST be on the URL — otherwise Discord drops to parent channel');
 });
 
-console.log(`\n\u2728 Total: ${passed} passed, ${failed} failed\n`);
-process.exit(failed > 0 ? 1 : 0);
+finish();

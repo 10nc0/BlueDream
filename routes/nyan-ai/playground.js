@@ -12,7 +12,7 @@ const capacityManager = require('../../utils/playground-capacity');
 const usageTracker = require('../../utils/playground-usage');
 const { PublicReader } = require('../../lib/public-reader');
 const { publicAIError } = require('../../lib/ai-errors');
-const { validatePlaygroundInput } = require('../../lib/playground-input');
+const { validatePlaygroundRequest, hasContextAttachment, normalizeSingleAttachment } = require('../../lib/playground-input');
 
 function requestReader(res, onProgress) {
     const controller = new AbortController();
@@ -108,20 +108,39 @@ function registerPlaygroundRoutes(app, deps) {
     });
 
     app.post('/api/playground', playgroundLimiter, async (req, res) => {
-        const inputError = validatePlaygroundInput(req.body);
-        if (inputError) return res.status(400).json({ error: inputError, code: 'PLAYGROUND_INPUT_REQUIRED' });
+        const inputError = validatePlaygroundRequest(req.body, { allowZipCandidate: true });
+        if (inputError) return res.status(400).json(inputError);
+
+        const zipExtracted = await extractZipAttachments(req.body.zipData);
+        const extractedInputError = validatePlaygroundRequest(req.body, { zipExtracted });
+        if (extractedInputError) return res.status(400).json(extractedInputError);
         const clientIp = req.ip || req.connection.remoteAddress;
         const research = requestReader(res);
 
         capacityManager.recordActivity(clientIp);
 
         try {
-            let { message, photo, audio, document, documentName, photos, audios, documents, history, zipData, contextAttachments, cachedFileHashes } = req.body;
+            let { message, photo, audio, document, documentName, photos, audios, documents, history, contextAttachments, cachedFileHashes } = req.body;
             let finalPrompt = message || '';
             let extractedContent = [];
             const responseFileHashes = [];
 
-            const zipExtracted = await extractZipAttachments(zipData);
+            const photoAttachment = normalizeSingleAttachment(photo, 'image', 'photo');
+            if (photoAttachment) {
+                photos = (Array.isArray(photos) ? photos : []).concat(photoAttachment);
+                photo = null;
+            }
+            const audioAttachment = normalizeSingleAttachment(audio, 'voice-recording', 'audio');
+            if (audioAttachment) {
+                audios = (Array.isArray(audios) ? audios : []).concat(audioAttachment);
+                audio = null;
+            }
+            const documentAttachment = normalizeSingleAttachment(document, documentName || 'document', 'document');
+            if (documentAttachment) {
+                documents = (Array.isArray(documents) ? documents : []).concat(documentAttachment);
+                document = null;
+            }
+
             photos = (photos || []).concat(zipExtracted.photos);
             audios = (audios || []).concat(zipExtracted.audios);
             documents = (documents || []).concat(zipExtracted.documents);
@@ -134,6 +153,15 @@ function registerPlaygroundRoutes(app, deps) {
             if (transcripts.length > 0) {
                 const spoken = transcripts.join(' ');
                 finalPrompt = finalPrompt ? `${finalPrompt} ${spoken}` : spoken;
+            }
+
+            if ((!finalPrompt || !finalPrompt.trim()) && docList.length === 0 &&
+                normalizePhotoList(photos, photo).length === 0 &&
+                !hasContextAttachment(contextAttachments)) {
+                return res.status(400).json({
+                    code: 'PLAYGROUND_INPUT_REQUIRED',
+                    error: 'Please enter a message or upload a file.'
+                });
             }
 
             await fetchUrlsFromMessage(message, extractedContent, { publicReader: research.reader });
@@ -222,8 +250,12 @@ function registerPlaygroundRoutes(app, deps) {
     });
 
     app.post('/api/playground/stream', playgroundLimiter, async (req, res) => {
-        const inputError = validatePlaygroundInput(req.body);
-        if (inputError) return res.status(400).json({ error: inputError, code: 'PLAYGROUND_INPUT_REQUIRED' });
+        const inputError = validatePlaygroundRequest(req.body, { allowZipCandidate: true });
+        if (inputError) return res.status(400).json(inputError);
+
+        const zipExtracted = await extractZipAttachments(req.body.zipData);
+        const extractedInputError = validatePlaygroundRequest(req.body, { zipExtracted });
+        if (extractedInputError) return res.status(400).json(extractedInputError);
         const requestStartedAt = Date.now();
         const clientIp = req.ip || req.connection.remoteAddress;
 
@@ -233,11 +265,26 @@ function registerPlaygroundRoutes(app, deps) {
         const research = requestReader(res, sseStage);
 
         try {
-            let { message, photo, audio, document, documentName, photos, audios, documents, history, zipData, contextAttachments, cachedFileHashes } = req.body;
+            let { message, photo, audio, document, documentName, photos, audios, documents, history, contextAttachments, cachedFileHashes } = req.body;
             let extractedContent = [];
             const responseFileHashes = [];
 
-            const zipExtracted = await extractZipAttachments(zipData);
+            const photoAttachment = normalizeSingleAttachment(photo, 'image', 'photo');
+            if (photoAttachment) {
+                photos = (Array.isArray(photos) ? photos : []).concat(photoAttachment);
+                photo = null;
+            }
+            const audioAttachment = normalizeSingleAttachment(audio, 'voice-recording', 'audio');
+            if (audioAttachment) {
+                audios = (Array.isArray(audios) ? audios : []).concat(audioAttachment);
+                audio = null;
+            }
+            const documentAttachment = normalizeSingleAttachment(document, documentName || 'document', 'document');
+            if (documentAttachment) {
+                documents = (Array.isArray(documents) ? documents : []).concat(documentAttachment);
+                document = null;
+            }
+
             photos = (photos || []).concat(zipExtracted.photos);
             audios = (audios || []).concat(zipExtracted.audios);
             documents = (documents || []).concat(zipExtracted.documents);
@@ -256,6 +303,21 @@ function registerPlaygroundRoutes(app, deps) {
             if (transcripts.length > 0) {
                 const spoken = transcripts.join(' ');
                 message = message ? `${message} ${spoken}` : spoken;
+            }
+
+            if ((!message || !message.trim()) && docList.length === 0 &&
+                normalizePhotoList(photos, photo).length === 0 &&
+                !hasContextAttachment(contextAttachments)) {
+                const transcriptionInputError = {
+                    code: 'PLAYGROUND_INPUT_REQUIRED',
+                    error: 'Please enter a message or upload a file.'
+                };
+                if (!isClientDisconnected()) {
+                    res.status(400);
+                    sseStage({ type: 'error', ...transcriptionInputError, status: 400 });
+                    cleanup();
+                }
+                return;
             }
 
             await fetchUrlsFromMessage(message, extractedContent, { sseStage, isClientDisconnected, publicReader: research.reader });
@@ -368,7 +430,7 @@ function registerPlaygroundRoutes(app, deps) {
 
                 const auditMetadata = {
                     badge,
-                    confidence: pipelineResult.audit?.confidence ?? null,
+                    confidence: pipelineResult.auditResult?.confidence ?? pipelineResult.audit?.confidence ?? null,
                     reason: pipelineResult.audit?.reason || '',
                     didSearchRetry,
                     passCount: pipelineResult.passCount || 1

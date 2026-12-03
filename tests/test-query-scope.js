@@ -16,22 +16,8 @@ const {
     extractSendersFromQuery
 } = require('../utils/query-scope');
 
-let passed = 0, failed = 0;
-
-function test(label, fn) {
-    try { fn(); console.log(`  \u2705  ${label}`); passed++; }
-    catch (e) { console.log(`  \u274C  ${label}\n      ${e.message}`); failed++; }
-}
-function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
-function assertEqual(a, b, msg) {
-    if (a !== b) throw new Error(msg || `expected ${JSON.stringify(a)} === ${JSON.stringify(b)}`);
-}
-function assertSetEqual(actual, expected, msg) {
-    const a = new Set(actual), e = new Set(expected);
-    if (a.size !== e.size || [...e].some(x => !a.has(x))) {
-        throw new Error(`${msg || 'set mismatch'}\n  expected: [${[...e].sort()}]\n  got:      [${[...a].sort()}]`);
-    }
-}
+const { test, assert, assertEqual, assertSetEqual, finish } =
+    require('./helpers/sync-test-harness').createSyncTestHarness();
 
 // ──────────────────────────────────────────────────────────
 console.log('\n\uD83D\uDD0E parseQueryScope — date dimension');
@@ -171,5 +157,4 @@ test('msg passes only when ALL non-empty dims match (date + action)', () => {
     assertEqual(messageMatchesScope({ timestamp: '2026-03-15T00:00:00Z', content: 'masuk parkir'  }, s), false);
 });
 
-console.log(`\n\u2728 Total: ${passed} passed, ${failed} failed\n`);
-process.exit(failed > 0 ? 1 : 0);
+finish();

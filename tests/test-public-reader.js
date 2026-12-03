@@ -162,12 +162,53 @@ test('direct-first extraction preserves final source/title/time and does not cla
   } finally { await reader.dispose(); }
 });
 
-test('reading never upgrades a general answer to verified, while existing special modes stay unchanged', () => {
+test('public reading limitations remain separate from the two-pass audit badge', () => {
   const reader = { results: [{ ok: true, verified: false }] };
-  assert.equal(publicReadingAudit(reader, 'general').badge, 'unverified');
-  assert.equal(publicReadingAudit(reader, 'general').confidence, null);
+  const readingAudit = publicReadingAudit(reader, 'general');
+  assert.equal(readingAudit.badge, undefined);
+  assert.equal(readingAudit.confidence, null);
+  assert.match(readingAudit.reason, /not independent verification/);
   for (const mode of ['seed-metric', 'nyan-identity', 'psi-ema', 'forex']) assert.equal(publicReadingAudit(reader, mode), null);
   assert.equal(publicReadingAudit({ results: [] }, 'general'), null);
+});
+
+test('public-reader answers use the completed S3 verdict for their badge', async t => {
+  const nativeSetInterval = global.setInterval;
+  t.mock.method(global, 'setInterval', (...args) => nativeSetInterval(...args).unref());
+  const { PipelineOrchestrator } = require('../utils/pipeline-orchestrator');
+  const orchestrator = Object.create(PipelineOrchestrator.prototype);
+
+  const readerOptions = { requireS3Approval: true };
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'APPROVED', confidence: 95, providerContractValid: true
+  }, readerOptions), 'verified');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'ACCEPTED', confidence: 95, providerContractValid: true
+  }, readerOptions), 'verified');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'FIXABLE', confidence: 80, providerContractValid: true
+  }, readerOptions), 'corrected');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'REJECTED', confidence: 55, providerContractValid: true
+  }, readerOptions), 'unverified');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'BYPASS', confidence: 95, providerContractValid: true
+  }, readerOptions), 'bypass');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'APPROVED', confidence: 95, providerContractValid: false
+  }, readerOptions), 'unverified');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'APPROVED', confidence: 95
+  }, readerOptions), 'unverified');
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'API_FAILURE', providerContractValid: false
+  }, readerOptions), 'unavailable');
+  assert.equal(orchestrator.deriveBadge(null, readerOptions), 'unverified');
+
+  // Preserve the existing pre-verified bypass for non-reader paths.
+  assert.equal(orchestrator.deriveBadge({
+    verdict: 'BYPASS', confidence: 95, providerContractValid: true
+  }), 'verified');
 });
 
 test('only extracted links may be followed, within two hops and three pages', async () => {

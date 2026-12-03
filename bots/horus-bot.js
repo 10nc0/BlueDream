@@ -5,6 +5,7 @@
 // Purpose: Read-only bot for fetching Nyan AI audit logs
 
 const logger = require('../lib/logger');
+const { initializeDiscordClient, shutdownDiscordClient } = require('../lib/discord-client-lifecycle');
 
 class HorusBot {
     constructor() {
@@ -12,55 +13,17 @@ class HorusBot {
         this.ready = false;
     }
 
-    async initialize() {
-        if (this.client) {
-            logger.info('⚡ Horus bot already initialized');
-            return;
-        }
-
-        const horusToken = process.env.HORUS_AI_LOG_TOKEN;
-        if (!horusToken) {
-            logger.warn('⚠️ HORUS_AI_LOG_TOKEN not set — AI audit reading disabled');
-            return;
-        }
-
-        try {
-            const { Client, GatewayIntentBits } = require('discord.js');
-            this.client = new Client({
-                intents: [
-                    GatewayIntentBits.Guilds,
-                    GatewayIntentBits.GuildMessages,
-                    GatewayIntentBits.MessageContent
-                ]
-            });
-
-            this.client.on('error', (error) => {
-                logger.error({ err: error }, 'Horus bot error');
-            });
-
-            await Promise.race([
-                new Promise((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        reject(new Error('Horus login timeout (30s)'));
-                    }, 30000);
-
-                    this.client.once('clientReady', () => {
-                        clearTimeout(timeout);
-                        this.ready = true;
-                        logger.info({ tag: this.client.user.tag }, '🔍 Horus (Ω) logged in');
-                        resolve();
-                    });
-                }),
-                this.client.login(horusToken)
-            ]);
-
-            logger.info('🔍 Horus bot ready for AI audit reading');
-        } catch (error) {
-            logger.error({ err: error }, '❌ Failed to initialize Horus bot');
-            this.client = null;
-            this.ready = false;
-            throw error;
-        }
+    initialize() {
+        return initializeDiscordClient(this, {
+            token: process.env.HORUS_AI_LOG_TOKEN, name: 'Horus', label: '🔍 Horus (Ω)', logger,
+            missingMessage: '⚠️ HORUS_AI_LOG_TOKEN not set — AI audit reading disabled',
+            createClient: () => {
+                const { Client, GatewayIntentBits } = require('discord.js');
+                return new Client({
+                    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent]
+                });
+            }
+        });
     }
 
     async fetchAuditLogs(threadId, limit = 50) {
@@ -336,12 +299,7 @@ class HorusBot {
     }
 
     async shutdown() {
-        if (this.client) {
-            logger.info('🛑 Shutting down Horus...');
-            await this.client.destroy();
-            this.client = null;
-            this.ready = false;
-        }
+        await shutdownDiscordClient(this, logger, 'Horus');
     }
 }
 

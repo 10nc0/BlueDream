@@ -5,6 +5,8 @@ const { Readable } = require('node:stream');
 const { consumeCompletionStream } = require('../lib/llm-stream');
 const { canStreamDraft } = require('../lib/playground-latency');
 const { bridgeQueryDeterministic } = require('../utils/grammar-bridge');
+const { detectLanguage } = require('../utils/language-detector');
+const { buildSystemContext } = require('../utils/preflight-router');
 const { runPublicResearch } = require('../utils/playground-research');
 const { SearchKernel } = require('../lib/tools/search-kernel');
 // The existing memory manager owns a service cleanup interval. Do not let it
@@ -61,14 +63,19 @@ test('strict surfaces, attachments, retries and high-risk follow-ups stay audit 
     assert.equal(canStreamDraft({ ...state, retryCount: 1 }, input), false);
 });
 
-test('deterministic grammar preserves intent, explicit geo/time, language and lens', () => {
+test('deterministic grammar preserves explicit geo/time without inferring location from language', () => {
     const result = bridgeQueryDeterministic('buat laporan housing Singapore terkini', { finance: 1 });
     assert.equal(result.intent, 'C');
     assert.equal(result.context.geo, 'Singapore');
     assert.equal(result.context.time, 'current');
     assert.equal(result.sessionLens.finance, 1);
     assert.equal(result.sessionLens['real-estate'], 1);
-    assert.equal(bridgeQueryDeterministic('東京の歴史').context.language, 'ja');
+    const shortIndonesian = bridgeQueryDeterministic('pandu sjahrir masih CIO danantara?');
+    assert.equal(shortIndonesian.context.geo, null);
+    assert.equal(shortIndonesian.context.language, null);
+    assert.equal(detectLanguage('東京の歴史').lang, 'ja');
+    const messages = buildSystemContext({ routingFlags: {}, digestLanguage: 'tr' }, 'protocol');
+    assert(!messages.some(message => /Respond in tr\./i.test(message.content)));
     assert.match(bridgeQueryDeterministic('what about him?').subject, /him/);
 });
 

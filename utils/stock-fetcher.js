@@ -7,8 +7,14 @@
 const logger = require('../lib/logger');
 const axios = require('axios');
 const { GROQ_API_URL, AI_MODELS } = require('../config/constants');
-const YahooFinance = require('yahoo-finance2').default;
-const yahooFinance = new YahooFinance({ suppressNotices: ['ripHistorical', 'yahooSurvey'] });
+let yahooFinance;
+function getYahooFinance() {
+  if (!yahooFinance) {
+    const YahooFinance = require('yahoo-finance2').default;
+    yahooFinance = new YahooFinance({ suppressNotices: ['ripHistorical', 'yahooSurvey'] });
+  }
+  return yahooFinance;
+}
 
 // ============================================================================
 // PHI-INTERPOLATION (ported from fetch-stock-prices.py)
@@ -500,15 +506,15 @@ async function fetchStockPrices(ticker, customPeriod = null) {
 
     const noValidate = { validateResult: false };
     const [dailyRaw, weeklyRaw, summaryRaw, quoteRaw] = await Promise.all([
-        yahooFinance.historical(safeTicker, queryOpts, noValidate),
-        yahooFinance.historical(safeTicker, { period1: weeklyPeriod1, period2, interval: '1wk' }, noValidate),
-        yahooFinance.quoteSummary(safeTicker, {
+        getYahooFinance().historical(safeTicker, queryOpts, noValidate),
+        getYahooFinance().historical(safeTicker, { period1: weeklyPeriod1, period2, interval: '1wk' }, noValidate),
+        getYahooFinance().quoteSummary(safeTicker, {
             modules: ['assetProfile', 'summaryDetail', 'defaultKeyStatistics', 'financialData', 'quoteType']
         }, noValidate).catch(() => ({})),
         // Near-real-time quote (Yahoo's free feed, ~15-20min delayed for most exchanges —
         // NOT tick-by-tick realtime. Used only for the display header; Ψ-EMA math stays
         // on daily closes by design (see replit.md AI Pipeline section).
-        yahooFinance.quote(safeTicker, {}, noValidate).catch(() => null),
+        getYahooFinance().quote(safeTicker, {}, noValidate).catch(() => null),
     ]);
 
     if (!dailyRaw || dailyRaw.length === 0) {

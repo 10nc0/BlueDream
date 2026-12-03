@@ -29,17 +29,25 @@ const AUDIT_SCHEMA = {
   properties: {
     verdict: { type: 'string', enum: ['APPROVED', 'FIXABLE', 'REJECTED'] },
     confidence: { type: 'number', minimum: 0, maximum: 100 },
-    checksPass: { type: 'array', items: { type: 'string' } },
+    checksPass: {
+      type: 'array', maxItems: 4,
+      items: { type: 'string', maxLength: 48 }
+    },
     issues: { type: 'array', items: {
       type: 'object', additionalProperties: false,
       required: ['severity', 'layer', 'check', 'quote', 'reason'],
       properties: {
         severity: { type: 'string', enum: ['CRITICAL', 'HIGH', 'MAJOR', 'MINOR'] },
         layer: { type: 'string', enum: ['THESIS', 'ANTITHESIS', 'SYNTHESIS'] },
-        check: { type: 'string' }, quote: { type: 'string' }, reason: { type: 'string' }
+        check: { type: 'string', maxLength: 48 },
+        quote: { type: 'string', maxLength: 120 },
+        reason: { type: 'string', maxLength: 140 }
       }
-    } },
-    suggestedFixes: { type: 'array', items: { type: 'string' } },
+    }, maxItems: 2 },
+    suggestedFixes: {
+      type: 'array', maxItems: 2,
+      items: { type: 'string', maxLength: 140 }
+    },
     dialecticalAnalysis: {
       type: 'object', additionalProperties: false,
       required: ['thesisGrounding', 'antithesisResolution', 'synthesisIntegrity'],

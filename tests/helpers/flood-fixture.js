@@ -49,6 +49,8 @@ async function fixture() {
             phi_breathe_stamp BIGINT,recorded_at TIMESTAMPTZ,sent_at TIMESTAMPTZ,attachment_cid TEXT);`);
     await pool.query(fs.readFileSync('migrations/core/015_ordered_inpipe.sql', 'utf8'));
     await pool.query(fs.readFileSync('migrations/core/016_burst_admission_indexes.sql', 'utf8'));
+    await pool.query(fs.readFileSync('migrations/core/017_tenant_entry_numbers.sql', 'utf8'));
+    await pool.query(fs.readFileSync('migrations/core/018_book_entry_numbers.sql', 'utf8'));
     const objects = new Map();
     let remoteId=1000;
     const client = {

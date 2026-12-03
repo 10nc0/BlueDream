@@ -18,35 +18,8 @@ process.env.FRACTAL_SALT = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
 
 const { buildCapsule } = require('../utils/message-capsule');
 const crypto = require('crypto');
-
-let passed = 0;
-let failed = 0;
-const failures = [];
-
-function test(label, fn) {
-    try {
-        fn();
-        console.log(`  ✅  ${label}`);
-        passed++;
-    } catch (e) {
-        console.log(`  ❌  ${label}`);
-        console.log(`      ${e.message}`);
-        failed++;
-        failures.push({ label, error: e.message });
-    }
-}
-
-function assert(condition, msg) {
-    if (!condition) throw new Error(msg || 'assertion failed');
-}
-
-function assertEqual(a, b, msg) {
-    if (a !== b) throw new Error(msg || `expected ${JSON.stringify(a)} === ${JSON.stringify(b)}`);
-}
-
-function assertNotEqual(a, b, msg) {
-    if (a === b) throw new Error(msg || `expected values to differ, both were ${JSON.stringify(a)}`);
-}
+const { test, assert, assertEqual, assertNotEqual, finish } =
+    require('./helpers/sync-test-harness').createSyncTestHarness();
 
 // Base capsule args
 const BASE = {
@@ -203,15 +176,4 @@ test('different buffer → different attachment hash', () => {
     assertNotEqual(c1.attachments[0].hash, c2.attachments[0].hash, 'different buffers should produce different hashes');
 });
 
-// ----------------------------------------------------------------
-// Summary
-// ----------------------------------------------------------------
-console.log(`\n${'='.repeat(50)}`);
-console.log(`📊 Results: ${passed} passed, ${failed} failed`);
-if (failures.length > 0) {
-    console.log('\nFailed tests:');
-    failures.forEach(f => console.log(`  ❌ ${f.label}: ${f.error}`));
-}
-console.log('='.repeat(50));
-
-process.exit(failed > 0 ? 1 : 0);
+finish();

@@ -15,6 +15,7 @@ function load(file, stubs) {
     vm.runInNewContext(fs.readFileSync(require.resolve(file), 'utf8'), {
         module, exports: module.exports,
         require: name => stubs[name] || (name === 'node:crypto' ? require(name)
+            : name === '../../lib/playground-input' ? require('../lib/playground-input')
             : name === '../lib/playground-latency' ? require(name) : {}),
         process: { env: {} }, console: logger,
         AbortController, AbortSignal, URL, Buffer, setTimeout, clearTimeout, Date
@@ -43,7 +44,19 @@ function routes(result, gate = { allowed: true }) {
         'express-rate-limit': () => noop,
         '../../lib/playground-input': require('../lib/playground-input'),
         './shared': shared,
-        './media': { normalizePhotoList: () => [], normalizeDocList: () => [], collectAudioList: () => [],
+        './media': {
+            normalizePhotoList: (photos, photo) => [
+                ...(Array.isArray(photos) ? photos.filter(item => item?.data) : []),
+                ...(photo ? [{ name: 'image', data: photo }] : [])
+            ],
+            normalizeDocList: (documents, document, documentName) => [
+                ...(Array.isArray(documents) ? documents.filter(item => item?.data) : []),
+                ...(document ? [{ name: documentName || 'document', data: document }] : [])
+            ],
+            collectAudioList: (audios, audio) => [
+                ...(Array.isArray(audios) ? audios.filter(item => item?.data) : []),
+                ...(audio ? [{ name: 'audio', data: audio }] : [])
+            ],
             buildDocAttachmentMeta: () => [], extractZipAttachments: async () => ({ photos: [], audios: [], documents: [] }),
             transcribeAudioList: async () => [], fetchUrlsFromMessage: async () => {} },
         '../../utils/doc-cache': { processAndCacheDocList: async () => {} },

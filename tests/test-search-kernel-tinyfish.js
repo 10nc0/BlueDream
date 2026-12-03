@@ -3,6 +3,8 @@
 
 const assert = require('assert');
 const axios = require('axios');
+const logger = require('../lib/logger');
+const { tinyfishCache } = require('../lib/fetch-cache');
 const { SearchKernel } = require('../lib/tools/search-kernel');
 const { ascribeSource } = require('../utils/source-ascriber');
 
@@ -66,6 +68,8 @@ async function run() {
     assert.strictEqual(result.provider, 'tinyfish');
     assert.strictEqual(result.result, 'tinyfish result');
     assert.strictEqual(receivedOptions.domainType, 'news');
+    assert.strictEqual(receivedOptions.timeoutMs, 2500, 'allow TinyFish time to respond while keeping its attempt bounded');
+    assert.strictEqual(receivedOptions.maxAttempts, 1, 'do not retry before fallback');
     assert.deepStrictEqual(calls, ['tinyfish']);
   }
 
@@ -93,6 +97,32 @@ async function run() {
 
   {
     const calls = [];
+    const kernel = makeKernel(calls, { tinyfish: null, brave: 'Brave fallback' });
+    kernel._rateOk = () => true;
+    let releaseTinyfish;
+    let markTinyfishStarted;
+    const tinyfishStarted = new Promise(resolve => { markTinyfishStarted = resolve; });
+    kernel._providers.tinyfish.execute = async () => {
+      calls.push('tinyfish');
+      markTinyfishStarted();
+      await new Promise(resolve => { releaseTinyfish = resolve; });
+      return null;
+    };
+
+    const firstSearch = kernel.search({ query: 'cold provider failure', tier: 'generic' });
+    await tinyfishStarted;
+    const concurrentSearch = await kernel.search({ query: 'another query', tier: 'generic' });
+    assert.strictEqual(concurrentSearch.provider, 'brave');
+    assert.deepStrictEqual(calls, ['tinyfish', 'brave'], 'only one cold TinyFish probe should run at a time');
+
+    releaseTinyfish();
+    const firstResult = await firstSearch;
+    assert.strictEqual(firstResult.provider, 'brave');
+    assert.deepStrictEqual(calls, ['tinyfish', 'brave', 'brave']);
+  }
+
+  {
+    const calls = [];
     const kernel = makeKernel(calls, { tinyfish: 'must not run', brave: 'seed metric fallback' });
     const result = await kernel.search({ query: 'Jakarta income 2025', tier: 'premium' });
     assert.strictEqual(result.provider, 'brave');
@@ -106,6 +136,57 @@ async function run() {
     const result = await kernel.search({ query: 'current pricing', tier: 'generic' });
     assert.strictEqual(result.provider, 'brave');
     assert.deepStrictEqual(calls, ['brave']);
+  }
+
+  {
+    process.env.TINYFISH_API_KEY = 'test-tinyfish-key';
+    process.env.PLAYGROUND_BRAVE_API = 'test-brave-key';
+    const originalGet = axios.get;
+    const originalWarn = logger.warn;
+    const warningCalls = [];
+    const calls = [];
+    let requestConfig;
+    let attempts = 0;
+    const tinyfish = require('../lib/tools/tinyfish-search');
+
+    tinyfishCache.clear();
+    axios.get = async (_url, config) => {
+      attempts++;
+      requestConfig = config;
+      calls.push('tinyfish');
+      const error = new Error(process.env.TINYFISH_API_KEY);
+      error.code = 'ECONNABORTED';
+      throw error;
+    };
+    logger.warn = (fields, message) => warningCalls.push(
+      typeof fields === 'string' && message === undefined ? fields : { fields, message }
+    );
+
+    try {
+      const kernel = new SearchKernel();
+      kernel._providers = {
+        tinyfish,
+        brave: { execute: async () => { calls.push('brave'); return 'brave fallback'; } },
+        ddg: { execute: async () => { calls.push('ddg'); return 'DDG fallback'; } },
+        exa: { execute: async () => null }
+      };
+      const result = await kernel.search({ query: 'bounded TinyFish failure fixture', tier: 'generic' });
+
+      assert.strictEqual(result.provider, 'brave');
+      assert.strictEqual(result.result, 'brave fallback');
+      assert.deepStrictEqual(calls, ['tinyfish', 'brave']);
+      assert.strictEqual(attempts, 1, 'a failed TinyFish attempt must not retry before fallback');
+      assert.strictEqual(requestConfig.timeout, 2500);
+      assert.strictEqual(requestConfig.params.domain_type, 'web');
+      assert.deepStrictEqual(warningCalls, [
+        '🐟 TinyFish search unavailable (status=none, code=ECONNABORTED), falling back'
+      ]);
+      assert(!JSON.stringify(warningCalls).includes('test-tinyfish-key'), 'provider errors must not log the API key');
+    } finally {
+      axios.get = originalGet;
+      logger.warn = originalWarn;
+      tinyfishCache.clear();
+    }
   }
 
   {

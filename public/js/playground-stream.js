@@ -7,6 +7,7 @@
     function cleanAnswer(text, streaming = false) {
         let fence = null;
         const lines = String(text).split('\n');
+        const confidenceMetadata = /^Confidence\s*:\s*(?:\d{1,3}(?:[.,]\d+)?\s*%|%\s*\d{1,3}(?:[.,]\d+)?)$/i;
         return lines.filter((line, index) => {
             const marker = line.match(/^\s*(`{3,}|~{3,})/);
             if (marker) {
@@ -17,7 +18,7 @@
             }
             if (fence) return true;
             const plain = line.replace(/[*_]/g, '').trim();
-            if (/^Confidence\s*:\s*\d{1,3}(?:\.\d+)?\s*%$/i.test(plain)) return false;
+            if (confidenceMetadata.test(plain)) return false;
             if (streaming && index === lines.length - 1 && plain &&
                 ('confidence:'.startsWith(plain.toLowerCase()) ||
                  /^Confidence\s*:\s*[\d.\s%]*$/i.test(plain))) return false;

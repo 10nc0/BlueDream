@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { PlaygroundStream, cleanAnswer } = require('../public/js/playground-stream');
+const { stripConfidenceMetadataLines } = require('../utils/confidence-metadata');
 const frame = data => `data: ${JSON.stringify(data)}\r\n\r\n`;
 const setup = () => {
     const events = [];
@@ -34,7 +35,7 @@ test('final tokens replace a draft; final answer and audit are emitted exactly o
         { type: 'audit', answerId: 'wrong', audit: { badge: 'refused' } },
         { type: 'audit', answerId: 'a', audit: { badge: 'verified', confidence: 80 } },
         { type: 'done', answerId: 'wrong', fullContent: 'wrong answer' },
-        { type: 'done', answerId: 'a', fullContent: 'Corrected final', replacesDraft: true, corrected: true },
+        { type: 'done', answerId: 'a', fullContent: 'Corrected final\nConfidence: 80%', replacesDraft: true, corrected: true },
         { type: 'done', fullContent: 'duplicate' });
     stream.finish();
     assert.deepEqual(events.filter(event => event.type === 'content').map(event => event.content),
@@ -42,6 +43,7 @@ test('final tokens replace a draft; final answer and audit are emitted exactly o
     assert.equal(events.filter(event => event.type === 'done').length, 1);
     assert.equal(events.at(-1).fullContent, 'Corrected final');
     assert.equal(events.at(-1).audit.badge, 'verified');
+    assert.equal(events.at(-1).audit.confidence, 80);
 });
 
 test('a new draft resets old content and identical draft announcements do not duplicate it', () => {
@@ -90,7 +92,14 @@ test('malformed JSON, invalid UTF-8 and oversized frames fail rather than silent
 });
 
 test('confidence metadata disappears, while prose and fenced examples are preserved', () => {
-    for (const line of ['**Confidence:** 100%', '**Confidence: 80%**', 'Confidence: 95.5%', '__Confidence:__ 80%']) {
+    for (const line of [
+        '**Confidence:** 100%',
+        '**Confidence: 80%**',
+        'Confidence: 95.5%',
+        '__Confidence:__ 80%',
+        'Confidence: %95',
+        '**Confidence:** %95'
+    ]) {
         assert.equal(cleanAnswer('Hello\n' + line + '\nGoodbye'), 'Hello\nGoodbye');
     }
     const ordinary = 'A 95% confidence interval.\n```text\nConfidence: 95%\n```\nConfidence: ask an expert.';
@@ -102,6 +111,40 @@ test('confidence metadata disappears, while prose and fenced examples are preser
     send(stream, { type: 'done', fullContent: 'Hello\n**Confidence:** 100%' });
     assert(events.filter(event => event.type === 'content').every(event => !/Conf|100/.test(event.content)));
     assert.equal(events.at(-1).fullContent, 'Hello');
+    const prefixPercent = setup();
+    send(prefixPercent.stream, { type: 'done', fullContent: 'Hello\nConfidence: %95' });
+    assert.equal(prefixPercent.events.at(-1).fullContent, 'Hello');
+});
+
+test('server answer formatting removes confidence footers before the API response', () => {
+    const answer = 'Answer\nConfidence: %95\n**Confidence: 95%**\n```text\nConfidence: 95%\n```';
+    const cleaned = stripConfidenceMetadataLines(answer);
+    assert(!cleaned.includes('Confidence: %95'));
+    assert(!cleaned.includes('**Confidence: 95%**'));
+    assert.match(cleaned, /```text\nConfidence: 95%\n```/);
+});
+
+test('confidence appears beside the verdict inside the single badge', () => {
+    const source = fs.readFileSync(require.resolve('../public/js/playground.js'), 'utf8');
+    const badgeSource = source.slice(source.indexOf('function createAuditBadge('),
+        source.indexOf('// ── Sources footer helpers'));
+    const context = {
+        document: {
+            createElement: () => ({
+                style: {},
+                children: [],
+                appendChild(child) { this.children.push(child); }
+            })
+        }
+    };
+    vm.createContext(context);
+    vm.runInContext(`${badgeSource}; this.createAuditBadge = createAuditBadge;`, context);
+    const badge = context.createAuditBadge({ badge: 'verified', confidence: 95 });
+    assert.deepEqual(Array.from(badge.children, child => child.textContent), ['🟢', 'Verified', '(95%)']);
+    assert.match(badge.title, /Confidence: 95%/);
+
+    const noConfidence = context.createAuditBadge({ badge: 'unverified', confidence: null });
+    assert.equal(noConfidence.children[2].textContent, '(—)');
 });
 
 test('the pending badge occupies layout space and bubbles cannot shrink over each other', () => {
@@ -110,9 +153,6 @@ test('the pending badge occupies layout space and bubbles cannot shrink over eac
     assert(!/height\s*:\s*0/.test(pending));
     assert.match(html, /\.audit-badge-placeholder:empty\s*\{\s*display:\s*none/);
     assert.match(html.match(/\.message\s*\{([^}]+)\}/)[1], /flex-shrink:\s*0/);
-    const source = fs.readFileSync(require.resolve('../public/js/playground.js'), 'utf8');
-    const badge = source.slice(source.indexOf('function createAuditBadge('), source.indexOf('// ── Sources footer helpers'));
-    assert(!/confSpan|confDisplay/.test(badge));
 });
 
 test('actual send handler ignores a non-cancelling old transport without resetting the next request', async () => {

@@ -16,6 +16,38 @@ function load(filename, env, overrides) {
 
 async function main() {
     const logger = { debug() {}, info() {}, warn() {}, error() {} };
+    for (const env of [
+        {}, { PLAYGROUND_AI_KEY: 'fixture-only' },
+        { NYANBOOK_AI_KEY: 'fixture-only' },
+        { PLAYGROUND_AI_KEY: 'fixture-a', NYANBOOK_AI_KEY: 'fixture-b' },
+        { PLAYGROUND_AI_KEY: '', NYANBOOK_AI_KEY: '' },
+        { PLAYGROUND_AI_KEY: 'fixture-only', NYANBOOK_AI_KEY: 'fixture-only' }
+    ]) {
+        const warnings = [];
+        load(require.resolve('../config'), env, {
+            '../lib/logger': { warn: message => warnings.push(message) }
+        });
+        assert.equal(warnings.length, env.PLAYGROUND_AI_KEY === 'fixture-only' &&
+            env.NYANBOOK_AI_KEY === 'fixture-only' ? 1 : 0);
+        assert.ok(warnings.every(message => !message.includes('fixture-')));
+    }
+
+    let marketLoads = 0;
+    const marketOverrides = { '../lib/logger': logger };
+    Object.defineProperty(marketOverrides, 'yahoo-finance2', { get() {
+        marketLoads++;
+        return { default: class {
+            historical() { return Promise.resolve([]); }
+            quoteSummary() { return Promise.resolve({}); }
+            quote() { return Promise.resolve(null); }
+        } };
+    } });
+    const stocks = load(require.resolve('../utils/stock-fetcher'), {}, marketOverrides);
+    stocks.sanitizeTicker('AAPL');
+    assert.equal(marketLoads, 0, 'importing market helpers must not load Yahoo');
+    await assert.rejects(stocks.fetchStockPrices('AAPL'), /No data found/);
+    await assert.rejects(stocks.fetchStockPrices('MSFT'), /No data found/);
+    assert.equal(marketLoads, 1, 'market requests share one lazily loaded SDK');
     for (const [name, token] of [
         ['hermes', 'HERMES_TOKEN'], ['thoth', 'THOTH_TOKEN'],
         ['idris', 'IDRIS_AI_LOG_TOKEN'], ['horus', 'HORUS_AI_LOG_TOKEN']

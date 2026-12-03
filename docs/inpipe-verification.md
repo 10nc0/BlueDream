@@ -1,5 +1,85 @@
 # Flood-safe ingestion verification
 
+## Shared-database safety review
+
+The reviewed ingestion change added 2,046 lines and removed 166 across 30 files.
+Its necessary behavior is bounded attempts, book-local delivery order with gaps,
+fenced ownership, durable per-destination receipts, and temporary retry-media
+references using the existing Limbo/Hermes/Thoth path. These are separate failure
+boundaries, not justification for a second queue or storage service. The
+coordinator alias and shared outpipe receipts reuse the same queue/table.
+
+The reviewed change did not alter migration files, the database resolver, kernel
+pool configuration, or PostgreSQL engine settings. This does **not** prove no
+startup/test invocation wrote to the shared database. Startup can run migrations,
+legacy-credential normalization and housekeeping; older direct integration tests
+could use the ambient database. A test signup reported during the earlier session
+is evidence that test activity reached the shared service, not evidence that
+customer data was deleted. Prior cleanup and all earlier invocations cannot be
+independently reconstructed from the retained evidence.
+
+Current destructive SQL entrypoints require an owned disposable local PostgreSQL
+PID, temporary data directory, matching port and test database. The runner supplies
+a restricted environment, not inherited production credentials. Direct invocations
+of the core, ordered, burst, flood, capacity, heartbeat and benchmark scripts are
+also tested to refuse an unowned environment. The bootstrap test separately owns
+its temporary PostgreSQL cluster. No shared-database DDL/DML is authorized by this
+review.
+
+The email path now attaches supplied bytes even without a ledger URL, sanitizes a
+supplied filename or supplies a MIME-based default, and preserves type metadata.
+Missing email bytes are rejected **before** a publication receipt starts, leaving
+the failure retryable rather than falsely marking an uncertain send. A table-driven
+regression rejects the ledger, confirms exact email bytes/name/type once, then
+recovers the ledger without resending the email.
+
+### Production evidence and unknowns
+
+A bounded read-only deployment investigation found:
+
+- 2026-11-30 21:34 UTC: connection timeout/unexpected termination; startup later
+  reported `DATABASE_URL: TIMEOUT; PG_VARS: ENOTFOUND`.
+- 2026-12-01 approximately 21:18–21:29 UTC: startup handshake failures, exit
+  status 1, refused health checks and a crash-loop message. A separate bot
+  null-client `user` error appeared around 21:26 UTC.
+- Around 21:28 UTC the database handshake succeeded and startup reported schemas
+  up to date through the complete-history fast path.
+- Deployment metadata reported a successful public autoscale build.
+
+These confirm connectivity failures and runtime crashes, **not** pool exhaustion,
+Supabase resource pressure, customer-data loss, or a schema change as their cause.
+Build proximity does not establish causation. Reviewed log pages were capped;
+the complete outage duration and counts are unknown. Metric queries failed due
+to the telemetry batch limit, so no pressure/rate measurements support attribution
+to development/test activity.
+
+### Bounded Limbo storage probe
+
+Read-only Discord metadata for the secret-configured Limbo target returned HTTP
+200 through Thoth; it matched the configured ID and was an unlocked, unarchived
+thread. The identifier stays secret. Secret-existence checks also confirmed
+production configuration for Limbo, Hermes and Thoth. No mapping from `t1-b1` to
+this thread is asserted; that tenant/book label is not used as a Discord target.
+
+Proposed next write, only with explicit approval: upload one clearly labelled
+tiny PNG (under 1 KiB) to **the existing secret-configured Limbo thread**, using the
+existing Hermes publisher; retain its exact message/attachment receipt; use Thoth
+to read that same attachment and compare byte length and SHA-256. Delete only that
+new test message if cleanup is approved. Stop on any error, with no automatic
+second upload. No tenant book, packet, ledger row or shared PostgreSQL write is
+part of this probe. It proves storage access only, not WhatsApp delivery, video
+playback, privacy for every Discord role, flood capacity or an SLA.
+
+The user subsequently approved that exact probe. Result: **one** 68-byte PNG
+upload through the existing Hermes multipart publisher, message and attachment
+receipt confirmed, exact attachment resolved through Thoth's `fetchAttachment`
+using a REST-only client adapter (no new gateway session), byte length and SHA-256
+matched, and only the newly created probe message was deleted successfully.
+SHA-256: `6b1048f8a6d40bac0b2954c18fefa40c4ea7a96120fc2e54b7317c0e43c2bbec`.
+Message/thread identifiers and signed CDN URLs are intentionally omitted.
+No database connection, customer packet replay, service restart or publishing was
+part of this live probe.
+
 Verified on 2026-12-01. No customer replay, skip, outbound WhatsApp/LINE message,
 new storage service, or publish was performed.
 

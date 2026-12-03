@@ -22,14 +22,18 @@ const SUITES = {
             'tests/test-discord-recovery.js'
         ],
         dbFiles: [
+            'tests/test-queue-operations-db.js',
             'tests/test-ordered-inpipe-db.js',
             'tests/test-inpipe-bursts-db.js',
-            'tests/test-flood-inpipe-db.js'
+            'tests/test-flood-inpipe-db.js',
+            'tests/test-ledger-proof-db.js'
         ]
     },
     ordered: { dbFiles: ['tests/test-ordered-inpipe-db.js'] },
+    operations: { dbFiles: ['tests/test-queue-operations-db.js'] },
     bursts: { dbFiles: ['tests/test-inpipe-bursts-db.js'] },
     flood: { dbFiles: ['tests/test-flood-inpipe-db.js'] },
+    proof: { dbFiles: ['tests/test-ledger-proof-db.js'] },
     capacity: { dbFiles: ['tests/test-ai-capacity-db.js'] },
     heartbeat: { dbFiles: ['tests/test-heartbeat-lease-db.js'] },
     core: { dbFiles: ['tests/test-core.js'], app: true }

@@ -15,27 +15,7 @@
 'use strict';
 
 const { KNOWN_CITIES_REGEX, CITY_EXPAND } = require('../utils/geo-data');
-
-let passed = 0;
-let failed = 0;
-const failures = [];
-
-function test(label, fn) {
-    try {
-        fn();
-        console.log(`  ✅  ${label}`);
-        passed++;
-    } catch (e) {
-        console.log(`  ❌  ${label}`);
-        console.log(`      ${e.message}`);
-        failed++;
-        failures.push({ label, error: e.message });
-    }
-}
-
-function assert(condition, msg) {
-    if (!condition) throw new Error(msg || 'assertion failed');
-}
+const { test, assert, finish } = require('./helpers/sync-test-harness').createSyncTestHarness();
 
 // ── Helper: extract cities from a query string (mirrors preflight-router line 413) ───────────
 function extractCitiesFromQuery(query) {
@@ -341,12 +321,4 @@ test("CITY_EXPAND maps 'la' → 'los angeles'", () => {
     assert(CITY_EXPAND['la'] === 'los angeles', `got '${CITY_EXPAND['la']}'`);
 });
 
-// ── Summary ────────────────────────────────────────────────────────────────────────────────────
-console.log(`\n${'='.repeat(58)}`);
-console.log(`📊 Preflight Cities Results: ${passed} passed, ${failed} failed`);
-if (failures.length > 0) {
-    console.log('\nFailed:');
-    failures.forEach(f => console.log(`  ❌ ${f.label}: ${f.error}`));
-}
-console.log('='.repeat(58));
-process.exit(failed > 0 ? 1 : 0);
+finish();

@@ -5,6 +5,7 @@
 
 const { StartupState, featureGate } = require('./lib/startup-state');
 const { MaintenanceQueue } = require('./lib/maintenance-queue');
+const { createOptionalBotStarter } = require('./lib/optional-bot-starter');
 const startup = new StartupState(message => console.log(message));
 startup.mark('process-start', 0);
 
@@ -14,7 +15,7 @@ startup.mark('process-start', 0);
 // Tries DATABASE_URL first (with a real handshake), falls back to discrete PG*
 // vars on network/auth failure. Fails closed only when both sources are
 // unavailable. NOTE: intentional console.error — runs before logger init.
-const { resolveRuntimePool } = require('./lib/db-resolver');
+const { resolveRuntimePool, isTransientDatabaseError } = require('./lib/db-resolver');
 let __dbResolution;
 let runtimePool;
 try {
@@ -29,14 +30,15 @@ try {
     startup.mark('database-handshake');
 } catch (err) {
     console.error(err.message);
-    console.error('');
+    console.error('Database readiness remains closed; this process has not started packet delivery.');
+    console.error('Check database availability, connection limits, TLS and credentials; failures above are sanitized categories.');
     console.error('   Set DATABASE_URL OR PGHOST/PGUSER/PGPASSWORD/PGDATABASE/PGPORT.');
     console.error('   Any PostgreSQL provider works (Replit DB, Neon, Supabase, Cloud SQL, RDS, self-hosted).');
     process.exit(1);
 }
 if (__dbResolution.attempts.length > 0) {
     for (const a of __dbResolution.attempts) {
-        console.warn(`⚠️  ${a.source}: ${a.host} did not accept a postgres handshake (${a.code || 'ERR'}), trying next source`);
+        console.warn(`⚠️  ${a.source}: ${a.host} handshake failed (${a.code}); another source or bounded retry succeeded`);
     }
 }
 console.log(`✅ Database: using ${__dbResolution.source === 'DATABASE_URL' ? 'DATABASE_URL' : 'PG* env vars'} (${__dbResolution.shortHost})`);
@@ -92,12 +94,18 @@ startup.mark('imports-ready');
 // upstream by resolveDatabase() (handles DATABASE_URL OR PG* equivalently).
 // NOTE: LLM provider uses an "at-least-one" check below (Groq / OpenRouter / Ollama).
 // NOTE: NYANBOOK_WEBHOOK_URL is a soft-warn — Discord is one of several optional outpipes.
+// Replit sets REPLIT_DEPLOYMENT=1 when deployed (not 'true').
+const isProd = process.env.REPLIT_DEPLOYMENT === '1' || process.env.NODE_ENV === 'production';
+const FRACTAL_SALT_PLACEHOLDER = 'change-me-to-a-random-64-char-hex-string-in-production';
+
 const criticalSecrets = {
     SESSION_SECRET: 'Session encryption key',
-    FRACTAL_SALT: 'Secure book ID generation (crypto salt)',
 };
 
 const missingCriticalSecrets = Object.entries(criticalSecrets).filter(([key]) => !process.env[key]);
+if (isProd && (!process.env.FRACTAL_SALT || process.env.FRACTAL_SALT === FRACTAL_SALT_PLACEHOLDER)) {
+    missingCriticalSecrets.push(['FRACTAL_SALT', 'Secure book ID generation (crypto salt)']);
+}
 
 if (missingCriticalSecrets.length > 0) {
     // NOTE: intentional console.error — process.exit(1) path fires before logger is reliable
@@ -132,10 +140,6 @@ const ALLOWED_NUMBERS = process.env.ALLOWED_NUMBERS ? process.env.ALLOWED_NUMBER
 // Optional — Discord outpipe. Undefined when NYANBOOK_WEBHOOK_URL is not set; callers guard with ?.
 const NYANBOOK_LEDGER_WEBHOOK = process.env.NYANBOOK_WEBHOOK_URL;
 
-// ENVIRONMENT CHECK (must be defined before pool for SSL config)
-// Replit sets REPLIT_DEPLOYMENT=1 when deployed (not 'true')
-const isProd = process.env.REPLIT_DEPLOYMENT === '1' || process.env.NODE_ENV === 'production';
-
 // POOL: built from the resolver. The resolver only appends pool_mode=transaction
 // for PgBouncer-style hosts (Supabase pooler, Neon pooler, *.pgbouncer.*) and
 // turns SSL off for loopback / RFC1918 / single-label hosts. Custom CA via
@@ -143,7 +147,8 @@ const isProd = process.env.REPLIT_DEPLOYMENT === '1' || process.env.NODE_ENV ===
 const pool = runtimePool;
 startup.instrumentPool(pool);
 const maintenance = new MaintenanceQueue({ pool, concurrency: 1,
-    onError: (name, error) => logger.warn({ name, code: error.code }, `Startup maintenance retry: ${name}`) });
+    onError: (name, err) => logger[isTransientDatabaseError(err) ? 'warn' : 'error'](
+        { err, waiting: pool.waitingCount }, `Maintenance deferred: ${name}`) });
 phiBreathe.setMaintenanceQueue(maintenance);
 
 // CONNECTION POOL MONITORING: Track connection lifecycle
@@ -216,6 +221,9 @@ app.use(helmet({
             scriptSrc: ["'self'"], // External JS externalized to /vendor/
             styleSrc: ["'self'", "'unsafe-inline'"], // Inline styles required for dynamic UI
             imgSrc: ["'self'", "data:", "https:"], // Discord CDN media + data URIs
+            // Video/audio players load attachments straight from Discord's CDN.
+            // Without this, default-src 'self' blocks every <video>/<audio>.
+            mediaSrc: ["'self'", "blob:", "https://cdn.discordapp.com", "https://media.discordapp.net"],
             connectSrc: ["'self'"], // API calls to same origin only
             fontSrc: ["'self'"],
             frameSrc: ["'self'"], // For iframe embedding if needed
@@ -764,6 +772,7 @@ let stopQueueProcessor = () => {
     if (!_queueProcessorReady) logger.warn('SIGTERM arrived before queue processor initialized — skipping wait');
     return Promise.resolve();
 };
+let stopBotRetries = () => {};
 
 // ===== GENESIS COUNTER API (Red Herring) =====
 // Expose counter state for debugging/monitoring
@@ -880,51 +889,52 @@ async function initializeKernel() {
             if (startup.stopping || !isBotReady(hermesBot)) { healingStarted = false; return; }
             healQueue.setDependencies(pool, hermesBot);
             await healQueue.initialize();
-            if (!startup.stopping) healQueue.start(20000);
+            if (!startup.stopping) healQueue.start(20000, maintenance);
             startup.mark('heal-ready');
         }).catch(() => { healingStarted = false; });
     };
     const wireBot = (name, bot) => {
-        if (!bot.client || bot.client._startupWired) return;
-        bot.client._startupWired = true;
+        const client = bot.client;
+        if (!client || client._startupWired) return;
+        client._startupWired = true;
         const ready = () => {
-            if (startup.stopping) return bot.client?.destroy?.();
+            if (bot.client !== client) return;
+            if (startup.stopping) return;
             startup.services[name] = 'ready';
             startup.mark(`bot-${name}-ready`);
             phiBreathe.updateNodeStatus(name, true);
             if (name === 'hermes') startHealing();
             if (name === 'idris') phiBreathe.retryMonthlyClosing();
         };
-        bot.client.on('ready', ready);
-        bot.client.on('clientReady', ready);
-        bot.client.on('shardDisconnect', () => {
+        client.on('clientReady', ready);
+        client.on('shardDisconnect', () => {
+            if (bot.client !== client) return;
             startup.services[name] = 'disconnected';
             phiBreathe.deregisterNode(name);
         });
-        bot.client.on('error', () => { startup.services[name] = 'unavailable'; });
+        client.on('error', () => {
+            if (bot.client === client) startup.services[name] = 'unavailable';
+        });
     };
-    const startBots = () => { for (const [name, bot] of botEntries) {
-        startup.services[name] = 'starting';
-        bot.client?.on('ready', () => {
-            if (startup.stopping) return bot.client.destroy?.();
-            startup.services[name] = 'ready';
-            startup.mark(`bot-${name}-ready`);
+    const botStarter = createOptionalBotStarter({
+        logger,
+        isStopping: () => startup.stopping,
+        isReady: isBotReady,
+        wireBot,
+        onStarting: name => { startup.services[name] = 'starting'; },
+        onUnavailable: name => { startup.services[name] = 'unavailable'; },
+        onReady: name => {
+            if (startup.services[name] !== 'ready') {
+                startup.services[name] = 'ready';
+                startup.mark(`bot-${name}-ready`);
+            }
+            phiBreathe.updateNodeStatus(name, true);
             if (name === 'hermes') startHealing();
-        });
-        Promise.resolve().then(() => {
-            const initialized = bot.initialize();
-            wireBot(name, bot);
-            return initialized;
-        }).then(() => {
-            if (startup.stopping) return bot.client?.destroy?.();
-            startup.services[name] = isBotReady(bot) ? 'ready' : 'unavailable';
-            if (isBotReady(bot)) startup.mark(`bot-${name}-ready`);
-            if (name === 'hermes') startHealing();
-        }).catch(error => {
-            startup.services[name] = 'unavailable';
-            logger.warn({ code: error.code, service: name }, `Optional startup service unavailable: ${name}`);
-        });
-    } };
+            if (name === 'idris') phiBreathe.retryMonthlyClosing();
+        }
+    });
+    stopBotRetries = botStarter.stop;
+    const startBots = () => botStarter.startAll(botEntries);
 
     const { initializeDatabase, initUsageTable, migrationRunner } = createDbInit(pool, tenantManager);
     tenantManager.setMigrationRunner(migrationRunner);
@@ -989,30 +999,6 @@ async function initializeKernel() {
     phiBreathe.registerNode('idris',  { role: 'scribe',  symbol: 'ι', status: idrisBot.isReady()  ? 'online' : 'offline' });
     phiBreathe.registerNode('horus',  { role: 'watcher', symbol: 'Ω', status: horusBot.isReady()  ? 'online' : 'offline' });
 
-    // Wire bot lifecycle events → NyanMesh deregister/reregister
-    // Uses public .client property (plain JS object field, not encapsulated)
-    const botLifecycle = [
-        { name: 'hermes', bot: hermesBot },
-        { name: 'thoth',  bot: thothBot  },
-        { name: 'idris',  bot: idrisBot  },
-        { name: 'horus',  bot: horusBot  }
-    ];
-    for (const { name, bot } of botLifecycle) {
-        if (!bot.client) continue;
-        bot.client.on('shardDisconnect', () => {
-            logger.warn({ node: name }, '🔌 NyanMesh: bot disconnected — %s', name);
-            phiBreathe.deregisterNode(name);
-        });
-        bot.client.on('error', () => {
-            phiBreathe.deregisterNode(name);
-        });
-        bot.client.on('ready', () => {
-            logger.info({ node: name }, '🔌 NyanMesh: bot reconnected — %s', name);
-            phiBreathe.updateNodeStatus(name, true);
-        });
-        wireBot(name, bot);
-    }
-
     // Server is now ready for requests
     logger.info('🌸 Multi-tenant NyanBook~ ready');
     phiBreathe.setPool(pool);
@@ -1038,6 +1024,7 @@ async function initializeKernel() {
     // Secrets are passed as closures, not raw env vars, to prevent accidental serialization
     initDeps({
         pool,
+        maintenance,
         tenantManager,
         authService,
         fractalId,
@@ -1131,8 +1118,8 @@ async function initializeKernel() {
     // Placeholder FRACTAL_SALT  → capsule HMAC proofs restart-invalid (ephemeral fallback corrupts integrity).
     (() => {
         const PLACEHOLDER_SESSION = 'change-me-to-a-long-random-string-in-production';
-        const PLACEHOLDER_FRACTAL  = 'change-me-to-a-random-64-char-hex-string-in-production';
-        if (process.env.NODE_ENV === 'production') {
+        const PLACEHOLDER_FRACTAL  = FRACTAL_SALT_PLACEHOLDER;
+        if (isProd) {
             const faults = [];
             if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET === PLACEHOLDER_SESSION) {
                 faults.push('SESSION_SECRET is unset or still the .env.example placeholder — JWTs are forgeable');
@@ -1247,7 +1234,7 @@ async function initializeKernel() {
         const { worker: outboxWorker } = require('./lib/outpipes/worker');
         if (require('./lib/delivery-environment').isDeliveryAuthority()) {
             outboxWorker.setPool(pool);
-            outboxWorker.start(3000);
+            outboxWorker.start(30000, maintenance);
         } else {
             logger.info('Development outbox delivery disabled');
         }
@@ -1299,6 +1286,7 @@ async function initializeKernel() {
 async function gracefulShutdown(signal, code = 0) {
     if (startup.stopping) return;
     startup.close();
+    stopBotRetries();
     serverReady = false;
     server.close();
     logger.info({ signal }, 'Graceful shutdown: stopping queue processor...');

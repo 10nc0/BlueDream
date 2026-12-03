@@ -18,16 +18,7 @@
 
 const crypto = require('crypto');
 
-let passed = 0, failed = 0;
-
-function test(label, fn) {
-    try { fn(); console.log(`  \u2705  ${label}`); passed++; }
-    catch (e) { console.log(`  \u274C  ${label}\n      ${e.message}`); failed++; }
-}
-function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
-function assertEqual(a, b, msg) {
-    if (a !== b) throw new Error(msg || `expected ${JSON.stringify(a)} === ${JSON.stringify(b)}`);
-}
+const { test, assert, assertEqual, finish } = require('./helpers/sync-test-harness').createSyncTestHarness();
 
 function hashToken(raw) {
     return crypto.createHash('sha256').update(raw).digest('hex');
@@ -273,5 +264,4 @@ test('registry row with malformed tenant_schema is rejected by schema guard', ()
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-console.log(`\n\u2728 Total: ${passed} passed, ${failed} failed\n`);
-process.exit(failed > 0 ? 1 : 0);
+finish();

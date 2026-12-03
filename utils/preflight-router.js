@@ -276,9 +276,8 @@ async function preflightRouter(options) {
     forexData: null,
     forexContext: null,
     codeContext: null,
-    // Digest context carried forward for pipeline consumers (geo → search, language → buildSystemContext)
+    // Digest geo is carried forward for search; query language is left to the model.
     digestGeo: null,
-    digestLanguage: null,
     error: null
   };
 
@@ -301,16 +300,6 @@ async function preflightRouter(options) {
       if (safeGeo) {
         result.digestGeo = safeGeo;
         logger.debug(`🌍 Digest: geo context = "${safeGeo}"`);
-      }
-    }
-    if (digest.context?.language && digest.context.language !== 'en') {
-      // Normalize language: ISO 639-1 two-letter code only (e.g. "id", "ms", "zh")
-      // Reject anything that doesn't match the pattern to prevent prompt injection
-      const rawLang = String(digest.context.language).trim().toLowerCase();
-      const safeLang = /^[a-z]{2}(-[a-z]{2})?$/.test(rawLang) ? rawLang : null;
-      if (safeLang) {
-        result.digestLanguage = safeLang;
-        logger.debug(`🗣️ Digest: language = "${safeLang}"`);
       }
     }
   }
@@ -1104,13 +1093,6 @@ function buildSystemContext(preflight, nyanProtocolPrompt, options = {}) {
     logger.debug('📄 Create mode seed injected (isCreateIntent=true)');
   }
 
-  // Language hint: when digest detected a non-English query, mirror output language
-  // Injected last so it has high recency weight vs. other system messages
-  if (preflight.digestLanguage && preflight.digestLanguage !== 'en') {
-    messages.push({ role: 'system', content: `Respond in ${preflight.digestLanguage}.` });
-    logger.debug(`🗣️ Language hint injected: respond in ${preflight.digestLanguage}`);
-  }
-  
   return messages;
 }
 

@@ -105,6 +105,8 @@ async function run() {
                 sender_name TEXT,body TEXT,has_attachment BOOL,media_url TEXT,media_type TEXT,
                 phi_breathe_stamp BIGINT,recorded_at TIMESTAMPTZ,sent_at TIMESTAMPTZ,attachment_cid TEXT);`);
         await db.query(rewrite(fs.readFileSync('migrations/core/015_ordered_inpipe.sql', 'utf8')));
+        await db.query(rewrite(fs.readFileSync('migrations/core/017_tenant_entry_numbers.sql', 'utf8')));
+        await db.query(rewrite(fs.readFileSync('migrations/core/018_book_entry_numbers.sql', 'utf8')));
         await db.query(`INSERT INTO ${schema}.book_registry VALUES
             (1,$1,'fixture','t999-b1','fixture','fixture-book','{}','[]','active','sender','sender')`, [tenant]);
         await db.query(`INSERT INTO ${tenant}.books(id,name,fractal_id,output_credentials,outpipes_user) VALUES(1,'fixture','t999-b1',$1,'[]')`,
@@ -134,6 +136,9 @@ async function run() {
         assert.equal((await queue.enqueue(packets[1])).duplicate, true);
         await competitor.enqueue(packet('sender-X', 'independent X'));
         const heads = await Promise.all([queue.claim(), competitor.claim()]);
+        // A busy global admission gate yields instead of parking another DB
+        // connection; its caller polls again after the winning claim commits.
+        for (let i = 0; i < heads.length; i++) if (!heads[i]) heads[i] = await queue.claim();
         assert.deepEqual(new Set(heads.map(row => row.payload.msg.body)), new Set(['#A', 'independent X']));
         for (const row of heads) await processRow(row);
         await processRow(await queue.claim());
@@ -169,17 +174,18 @@ async function run() {
         assert.deepEqual(published, ['#restart']);
         assert.equal((await db.query(`SELECT COUNT(*)::int AS n FROM ${tenant}.anatta_messages`)).rows[0].n, 1);
         await clear();
-        // Lost send receipt: hold, never blindly resend, retain successor.
+        // Lost send receipt: hold, never blindly resend, but let the successor proceed.
         await queue.enqueue(packet('uncertain', 'may have sent'));
-        await queue.enqueue(packet('uncertain', 'must wait'));
+        const successor = await queue.enqueue(packet('uncertain', 'continue after gap'));
         row = await queue.claim(); failReceipt = true;
         await assert.rejects(processRow(row), /fixture receipt/);
         assert.equal(await queue.retry(row, new Error('receipt failed')), 'failed');
-        assert.equal(await competitor.claim(), null);
+        const next = await competitor.claim();
+        assert.equal(next.id, successor.id);
         assert.deepEqual(published, ['may have sent']);
         const held = await pool.query("SELECT status,last_error FROM core.message_queue WHERE id=$1", [row.id]);
         assert.match(held.rows[0].last_error, /HELD/);
-        console.log('Passed: archive retries reuse receipts; uncertain publication holds without duplicates.');
+        console.log('Passed: uncertain publication stays held without replay and does not block its successor.');
         await clear();
         // Recovery/fencing before publication is safe; expired sends are held.
         await queue.enqueue(packet('recovery', 'prepare'));
@@ -197,17 +203,18 @@ async function run() {
         assert.equal((await pool.query('SELECT status FROM core.message_queue WHERE id=$1', [row.id])).rows[0].status, 'failed');
         console.log('Passed: expired ownership is fenced and uncertain recovered sends are held.');
         await clear();
-        // Terminal preparation errors are retained and block their own sender.
+        // Terminal preparation errors stay held but do not block their sender.
         await queue.enqueue(packet('terminal', 'bad media'));
-        await queue.enqueue(packet('terminal', 'next group'));
+        const terminalSuccessor = await queue.enqueue(packet('terminal', 'next group'));
         for (let attempt = 0; attempt < 3; attempt++) {
             row = await queue.claim();
             await queue.retry(row, { code: 'INPIPE_MEDIA_FAILED' });
             await wake(row);
         }
-        assert.equal(await competitor.claim(), null);
+        const afterTerminal = await competitor.claim();
+        assert.equal(afterTerminal.id, terminalSuccessor.id);
         assert.equal((await pool.query('SELECT status FROM core.message_queue WHERE id=$1', [row.id])).rows[0].status, 'failed');
-        console.log('Passed: terminal preparation errors retain their successors.');
+        console.log('Passed: terminal failures remain indexed and never freeze their successors.');
         await clear();
         // Shared cap, not one cap per application instance.
         for (let i = 0; i < 5; i++) await queue.enqueue(packet(`parallel-${i}`, `parallel ${i}`));

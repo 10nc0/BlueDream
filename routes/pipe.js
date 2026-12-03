@@ -84,11 +84,15 @@ function registerPipeRoutes(app, deps) {
     // (they are discretionary, stateless calls that don't touch the ledger).
     const isProd = require('../lib/delivery-environment').isDeliveryAuthority();
     let queueProcessor = null;
+    const stopCleanup = [];
     if (isProd) {
+        if (!deps.maintenance) throw new Error('Inpipe maintenance scheduler not initialized');
         recoverStaleProcessing(logger).catch(err => logger.error({ err }, 'Queue recovery startup failed'));
         queueProcessor = startQueueProcessor({ ...deps, channelRegistry });
-        setInterval(() => cleanupIdempotencyCache(pool, logger), 60 * 1000);
-        setInterval(() => cleanupDoneMessages(pool, logger), 60 * 60 * 1000);
+        stopCleanup.push(
+            deps.maintenance.periodic('inpipe-idempotency', () => cleanupIdempotencyCache(pool, logger), 60 * 1000),
+            deps.maintenance.periodic('inpipe-done-cleanup', () => cleanupDoneMessages(pool, logger), 60 * 60 * 1000)
+        );
     } else {
         logger.warn('⚠️  Dev mode: inpipe queue processor DISABLED — packets will not be processed (prod only)');
     }
@@ -830,7 +834,10 @@ function registerPipeRoutes(app, deps) {
 
     logger.info('📥 Pipe routes registered: %s', registeredRoutes.join(', '));
 
-    return { endpoints: registeredRoutes.length, stopQueueProcessor: queueProcessor?.stop ?? (() => {}) };
+    return { endpoints: registeredRoutes.length, stopQueueProcessor: () => {
+        for (const stop of stopCleanup) stop();
+        return queueProcessor?.stop();
+    } };
 }
 
 module.exports = { registerPipeRoutes };

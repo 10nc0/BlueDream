@@ -8,6 +8,14 @@ const { parseHost, buildConnectionStringFromUrl } = require('../lib/db-resolver'
 
 const isProd = process.env.REPLIT_DEPLOYMENT === '1' || process.env.NODE_ENV === 'production';
 
+// Advisory for legacy installs; current inference uses OPENROUTER_API_KEY.
+if (process.env.PLAYGROUND_AI_KEY &&
+    process.env.PLAYGROUND_AI_KEY === process.env.NYANBOOK_AI_KEY) {
+  require('../lib/logger').warn(
+    'PLAYGROUND_AI_KEY and NYANBOOK_AI_KEY share a credential. Use separate provider quotas for legacy deployments; current OpenRouter traffic still shares OPENROUTER_API_KEY.'
+  );
+}
+
 const config = {
   env: {
     isProd,

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { assertDisposablePostgres, OWNER_MARKER, DATABASE_NAME } = require('./helpers/require-disposable-postgres');
 
 function fixture() {
@@ -59,5 +60,22 @@ test('destructive SQL guard accepts only the marked owned temporary server', () 
         });
     } finally {
         fs.rmSync(f.directory, { recursive: true, force: true });
+    }
+});
+
+test('direct SQL entrypoints all refuse an unowned database', () => {
+    for (const file of [
+        'test-core.js', 'test-ordered-inpipe-db.js', 'test-inpipe-bursts-db.js',
+        'test-flood-inpipe-db.js', 'test-ai-capacity-db.js',
+        'test-heartbeat-lease-db.js', 'benchmark-inpipe-flood.js'
+    ]) {
+        const result = spawnSync(process.execPath, [path.join(__dirname, file)], {
+            // Never pass the real shared database or credentials to this check.
+            env: { PATH: process.env.PATH, HOME: os.homedir(), NODE_ENV: 'test' },
+            encoding: 'utf8', timeout: 10000
+        });
+        assert.ifError(result.error);
+        assert.notEqual(result.status, 0, `${file} must fail closed`);
+        assert.match(result.stderr, /requires the owned disposable PostgreSQL runner/, file);
     }
 });

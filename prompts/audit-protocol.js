@@ -285,6 +285,9 @@ OUTPUT FORMAT (JSON only, no markdown):
 }
 
 IMPORTANT: Do NOT include the original answer in your response. Only output the audit verdict and findings.
+Keep the JSON compact: at most 4 short checks, 2 highest-priority issues, and 2 fixes.
+Keep each check under 48 characters, quote under 120 characters, and each reason/fix under 140 characters.
+If the answer passes, use empty issues and suggestedFixes arrays. Do not repeat the checklist or explain the verdict in prose.
 
 UNIFIED CONFIDENCE GRADING (NYAN Protocol ANALYSIS HIERARCHY):
 Confidence is determined by DATA QUALITY TIER USED in the response:

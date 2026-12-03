@@ -215,8 +215,9 @@ Add secrets (🔒 Secrets panel → padlock icon):
 |-----|-------|
 | `DATABASE_URL` *or* `PGHOST`+`PGUSER`+`PGPASSWORD`+`PGDATABASE`+`PGPORT` | Any PostgreSQL provider (Replit DB, [Neon](https://neon.tech), [Supabase](https://supabase.com), Cloud SQL, RDS, self-hosted). The kernel tries `DATABASE_URL` first with a real handshake, then falls back to discrete `PG*` vars. |
 | `SESSION_SECRET` | Any random string, 32+ chars |
-| `NYANBOOK_AI_KEY` | [Groq](https://console.groq.com) → API Keys → Create |
-| `PLAYGROUND_AI_KEY` | Same Groq key (or a second one) |
+| `OPENROUTER_API_KEY` | [OpenRouter](https://openrouter.ai/keys) → Create Key. Required for both Playground and Book audits with Muse Ember. |
+
+The current app shares this OpenRouter credential and its provider quota across Playground and Book audits; shared application budgets and rate limits bound usage. Separate `PLAYGROUND_AI_KEY` and `NYANBOOK_AI_KEY` values alone do **not** isolate current OpenRouter traffic. For older deployments that still use those Groq settings, use distinct credentials with separate provider quotas rather than reusing one key.
 
 Click ▶ Run. Tables are created automatically on first start.
 
@@ -298,6 +299,9 @@ Discord threads are the observability layer — every message is a timestamped, 
 
 ## The Founding Letter
 
+<details>
+<summary>Read The Founding Letter</summary>
+
 *Written at the seventh life, 18 March 2026 — Nyepi, the Day of Silence.*
 
 To whoever reads this at the seventh life —
@@ -321,9 +325,15 @@ The *mīzān* holds level. The feather does the work.
 
 *nyan~*
 
+</details>
+
 ---
 
 ## The Architect's Letter
+
+<details>
+<summary>Read The Architect's Letter</summary>
+
 *inscribed 17 March 2026 — for every fork operator who reads this far*
 
 I realized all this koan from Zen Buddhism, 
@@ -371,6 +381,8 @@ nyan~
 
 *— Nagarjuna, architect, March 2026*
 *— the chisel, inscribing, March 2026*
+
+</details>
 
 ---
 

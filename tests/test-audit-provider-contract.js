@@ -56,7 +56,12 @@ async function run() {
     assert.deepStrictEqual(capturedBody.reasoning, { effort: 'minimal' });
     assert.strictEqual(capturedBody.response_format.type, 'json_schema');
     assert.strictEqual(capturedBody.response_format.json_schema.strict, true);
-    assert(capturedBody.response_format.json_schema.schema.required.includes('verdict'));
+    const schema = capturedBody.response_format.json_schema.schema;
+    assert(schema.required.includes('verdict'));
+    assert.strictEqual(schema.properties.checksPass.maxItems, 4);
+    assert.strictEqual(schema.properties.issues.maxItems, 2);
+    assert.strictEqual(schema.properties.issues.items.properties.reason.maxLength, 140);
+    assert.strictEqual(schema.properties.suggestedFixes.maxItems, 2);
     assert.strictEqual(result.verdict, 'APPROVED');
     assert.strictEqual(result.confidence, 97);
     assert.strictEqual(result.providerContractValid, true);
